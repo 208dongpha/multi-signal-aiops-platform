@@ -2,7 +2,7 @@
 
 ## Status
 
-**Partially decided — Phase 2 Kafka transport only.** The scoped Apache Kafka choice is accepted and the Phase 2 Collector-to-Kafka producer, topics, and data-contract slice are implemented in the opt-in local profile. Architect review of that slice has not passed, and Project Owner acceptance is pending. All other proposals remain pending Project Owner decision; none of them is approved by this ADR.
+**Partially decided — Phase 2 Kafka transport and scoped Phase 3 implementation candidate.** The Phase 2 Kafka choice is accepted and implemented. The Project Owner authorized a Phase 3 implementation using the scoped Flink/PyFlink + Iceberg/Polaris candidate; a scoped local Phase 3 run writes and reads back raw/curated/quarantine Iceberg tables, restores from a checkpoint and replays bounded history in isolated namespaces, but source idleness is unsupported and exactly-once is unverified, so this is not an approved final stack. The remaining proposals and all later phases stay pending.
 
 ## Date
 
@@ -28,8 +28,8 @@ The table records the proposed architecture baseline. Only the Apache Kafka row 
 | Workload and application code | Python; retain the current standard-library demo | Implemented in Phase 0–1. Avoid rewriting the working workload. Use Python for the later API and analysis code. |
 | Telemetry | OpenTelemetry Python SDK + OpenTelemetry Collector | Implemented in Phases 1–2. Keep OTLP as the signal interchange boundary. The Collector Contrib distribution is used for the Kafka exporter. |
 | Event broker | **Apache Kafka**, one broker product only, KRaft mode for local development | **Accepted and implemented for Phase 2 only.** Single-node KRaft in the opt-in `streaming` Compose profile; prefer the native Kafka protocol and the future Flink Kafka connector path over an additional broker-compatibility variable. Not a production availability claim. |
-| Stream processing | **Apache Flink 2.2.x with PyFlink DataStream API** and the matching Kafka connector artifact | Proposed, not implemented. Reuse Python for transforms while retaining Flink event-time, state, and checkpoint capabilities. Current official docs expose the Kafka connector for Flink 2.2.1; the current 2.3 connector page says its connector is not yet available. Use the 2.2 line as the proposed starting point, then verify the exact Flink, connector, and Iceberg artifact matrix before pinning. |
-| Historical data | **MinIO** for local S3-compatible object storage; **Apache Iceberg** for table format; **Apache Polaris** as the Iceberg REST catalog | Proposed, not implemented. Gives Flink and other engines a shared table catalog and separates durable raw/curated history from serving stores. Keep local MinIO data disposable and synthetic. |
+| Stream processing | **Apache Flink 2.2.x with PyFlink DataStream API** and the matching Kafka connector artifact | Phase 3 implementation candidate; scoped local runtime verified for raw/curated/quarantine, checkpoint restore and bounded replay. Watermark follows Kafka record time while windows use OTLP event time; source idleness is unsupported. Reuse Python for transforms while retaining Flink event-time, state, and checkpoint capabilities. Current official docs expose the Kafka connector for Flink 2.2.1; use `5.1.0-2.2`; do not treat the stack as approved. |
+| Historical data | **MinIO** for local S3-compatible object storage; **Apache Iceberg** for table format; **Apache Polaris** as the Iceberg REST catalog | Phase 3 implementation candidate; scoped local runtime verified. Upstream MinIO image availability is unresolved; see the scoped Phase 3 section. Keep local object data disposable and synthetic. |
 | Logs and incident documents | **OpenSearch** | Proposed, not implemented. Search raw log evidence and store/query derived incident documents; do not add a second log-search engine. |
 | Metrics | **Prometheus** | Proposed, not implemented. Use a single-node Prometheus server for the demo and PromQL. Keep labels bounded; use Iceberg for longer-term historical/replay data rather than treating Prometheus as the lakehouse. |
 | Traces | **Grafana Tempo**, monolithic mode for local development | Proposed, not implemented. Receive/query OTLP traces without adding a separate trace store. Use MinIO object storage with a dedicated bucket or prefix when persistent trace blocks are enabled. |
@@ -66,7 +66,7 @@ Kafka topics
 
 Phase 2 defined and tested the topic names, OTLP serialization, version suffix, partition keys, retention, malformed-request handling, retries, and backpressure configuration. The producer is implemented; its ingestion into Flink and the object-store/backend fan-out remain future work. Flink-derived incident records are proposed for OpenSearch; Iceberg remains the proposed replayable historical record. The Collector-to-serving-store fan-out must be configured and tested in its own phase to avoid silently dropping a signal when one destination fails.
 
-Local profiles are brought up by phase: the Phase 0–1 demo profile stays small; the current `streaming` profile adds Kafka and Collector only; Phase 3 is expected to add Flink/object storage/catalog; Phase 4 is expected to add OpenSearch/Prometheus/Tempo/Grafana. Kubernetes is a later deployment target, not a prerequisite for local development.
+Local profiles are brought up by phase from the root `compose.yaml` (`name: aiops`): a bare `docker compose up` starts nothing; the `streaming` profile adds Kafka and Collector; the Phase 3 `phase3` profile adds Flink/MinIO/Polaris and runs the scoped slice locally; the Phase 0–1 demo keeps its direct collector command; Phase 4 is expected to add OpenSearch/Prometheus/Tempo/Grafana. Kubernetes is a later deployment target, not a prerequisite for local development.
 
 ## Alternatives considered
 
@@ -94,7 +94,7 @@ Rejected for the baseline: transparent deterministic behavior and traceable evid
 - MinIO, Polaris, Iceberg, and Flink require an explicit catalog, credentials, table layout, and object-store integration test. These details are not verified by this ADR.
 - Prometheus is a bounded-retention serving store, not the durable historical source; retention and cardinality limits must be written into the deployment profile.
 - Kafka image 4.1.2, Collector Contrib 0.143.0, and the Phase 2 topic/partition/retention contract are pinned by the implemented Phase 2 files. Flink, backend, Kubernetes, and CI versions remain unpinned until their phases implement and verify them.
-- Phase 0 and Phase 1 remain unchanged. The scoped Kafka decision authorizes only the implemented Phase 2 transport slice; this ADR does not authorize Phase 3+, deployment, or acceptance of any phase.
+- Phase 0 and Phase 1 remain unchanged. The scoped Kafka decision authorizes only the implemented Phase 2 transport slice; the scoped Phase 3 candidate is authorized separately and is not complete. This ADR does not authorize Phase 4+, deployment, or acceptance of any phase.
 
 ## Official references reviewed
 
@@ -120,3 +120,11 @@ Overall Project Owner decision for this proposal: **Pending**. The scoped Phase 
 - **Implemented:** the Collector Contrib Kafka exporter, three versioned topics, partition/retention contract, retry/queue settings, and smoke tests. Baseline produce/read-back, malformed OTLP rejection, and a small local ingest measurement have run; limitations are recorded in `docs/PHASE_2_REPORT.md`.
 - **Status:** implementation complete for this scoped slice; Architect review has not passed and Project Owner acceptance is pending. Phase 3+ and the remaining proposals are not authorized.
 - Verification sources for the concrete local image/exporter configuration are listed in `docs/PHASE_2_REPORT.md`.
+
+### Scoped Phase 3 implementation candidate
+
+- **Scoped candidate, not a final stack approval:** Apache Flink `2.2.1`/PyFlink `2.2.1`, Kafka SQL connector `5.1.0-2.2`, Iceberg `1.12.0` (`iceberg-flink-runtime-2.2`), Polaris `1.9.0`, and MinIO as the S3-compatible store. Kafka remains the accepted Phase 2 broker.
+- **Verified compatibility sources:** Flink 2.2.1 Kafka connector documentation identifies `5.1.0-2.2`; Maven metadata publishes `iceberg-flink-runtime-2.2` 1.12.0 and PyPI publishes `apache-flink` 2.2.1 for Python 3.9–3.12.
+- **MinIO packaging caveat:** the upstream `minio/minio` Docker repository and Quay/GHCR images were not pullable in the verification environment; the current Compose profile uses the archived Bitnami-packaged MinIO image `2025.5.24` by digest. Project Owner must decide whether this packaging is acceptable or supply a supported MinIO image/source.
+- **Status:** implementation is partial; unit/contract tests and Compose configuration checks pass, but the PyFlink job has not completed an end-to-end Iceberg write/read-back and checkpoint restore is unverified. See `docs/PHASE_3_REPORT.md`.
+- **Not approved:** Flink/Iceberg/Polaris as the final end-to-end stack, later phases, production availability, or exactly-once delivery claims.

@@ -1,0 +1,4 @@
+apache-flink==2.2.1
+opentelemetry-proto==1.44.0
+boto3==1.40.0
+requests==2.32.5

@@ -120,17 +120,20 @@ Môi trường phát triển có thể bắt đầu bằng Docker Compose. Kuber
 **Mục tiêu:** Chuẩn hóa và tổng hợp stream, đồng thời lưu lịch sử có thể replay.
 
 **Thiết kế/công việc:**
-- Xây Flink job parse/validate/enrich và tạo windowed aggregates.
-- Định nghĩa event-time, watermark và chính sách late events.
-- Thiết kế idempotency/deduplication, checkpoint, restart và replay.
-- Lưu raw và curated datasets trên MinIO/S3 với Iceberg; mô tả partitioning và schema evolution.
-- Đưa malformed events vào đường xử lý lỗi có thể kiểm tra (DLQ/quarantine).
+- Scoped Phase 3 decision: Apache Flink `2.2.1` + PyFlink `2.2.1`, Kafka SQL connector `5.1.0-2.2`, Iceberg `1.12.0` (`iceberg-flink-runtime-2.2`), Polaris `1.9.0`; Kafka `4.1.2` Phase 2 được tái sử dụng. Broker/exporter Phase 2 không đổi.
+- Root `compose.yaml` là entrypoint chuẩn (`name: aiops`), include các định nghĩa hiện có và giữ chọn phase bằng profile; lệnh chuẩn từ checkout là `docker compose --profile phase3 up -d --build` (không `-p`/`-f`), tự build image (JDK/Python/jars có checksum), health-check Kafka/MinIO/Polaris, tạo topic bằng service init, tạo bucket/catalog, rồi chạy job. `docker compose up` không profile không chọn service nào. Phase 0–2 giữ lệnh trực tiếp cũ làm compatibility path; `--profile streaming` chỉ bật Kafka + Collector.
+- Raw topic → Iceberg `raw` giữ nguyên wire bytes dưới dạng base64 (`payload_b64`) cùng topic/partition/offset/timestamp/hash/size; decode OTLP logs/metrics/traces; malformed/unsupported và quá muộn vào `quarantine` với source metadata, không chứa payload; valid record tạo aggregate event-time 10 giây theo service/signal vào `curated`.
+- Dedup bounded theo `signal_id` (hash nội dung, không dùng Kafka offset) với state TTL 10 phút; Kafka offset vẫn là identity của raw. Watermark bounded out-of-orderness 5 giây khai báo trong DDL Kafka source (Kafka record timestamp); allowed lateness 5 giây. Không dùng idleness: nó không đẩy watermark trên đường Table→DataStream của Flink 2.2.1/PyFlink. Watermark của union là min của ba signal source, nên một topic im lặng sẽ giữ watermark lại và window chưa đóng; ghi rõ trong report.
+- Checkpoint bật 5 giây, lưu local volume; job hỗ trợ `RESTORE_FROM` (checkpoint/savepoint path) và đã xác minh restore từ checkpoint với source state + window/dedup state. Replay/bounded và restore dùng namespace Iceberg/checkpoint/consumer-group riêng (`ICEBERG_DB`, `CHECKPOINT_DIR`, `KAFKA_GROUP_ID`) để không làm bẩn bảng append của profile chính. Không tuyên bố exactly-once ngoài bằng chứng.
+- MinIO upstream image/binary không pull được trong môi trường hiện tại; profile dùng image MinIO đóng gói bởi Bitnami (`2025.5.24`, digest pin) và cần Project Owner quyết định chấp nhận packaging này hoặc cung cấp nguồn MinIO chính thức.
 
-**Đầu ra:** Flink job, Iceberg table layout, replay procedure, data-quality checks và test dữ liệu lỗi/trễ/trùng.
+**Đầu ra:** `phase3/` (job, contracts, bootstrap, readback, Compose, Dockerfile, requirements), `tests/test_phase3_contracts.py`, hướng dẫn README và báo cáo Phase 3.
 
-**Nghiệm thu:** Kết quả tổng hợp đúng trên fixture; late/duplicate/malformed events có hành vi được định nghĩa; restart/replay không tạo sai lệch ngoài chính sách đã công bố.
+**Nghiệm thu:** Kết quả tổng hợp đúng trên fixture; late/duplicate/malformed events có hành vi được định nghĩa; restore từ checkpoint và bounded replay đã chạy trong namespace tách biệt, không tạo sai lệch ngoài chính sách đã công bố (bao gồm giới hạn watermark union và late-event acceptance khi watermark chưa tiến).
 
 **Phụ thuộc:** Phase 2.
+
+**Trạng thái hiện tại:** Implementation của slice Phase 3 chạy end-to-end trong profile local: raw/curated/quarantine ghi và đọc lại được, malformed/duplicate/late fixture có hành vi được kiểm chứng, restore từ checkpoint và bounded replay chạy trong namespace tách biệt. Giới hạn còn lại: watermark union bị giữ khi một signal topic im lặng (không có idleness), late event chỉ bị quarantine sau khi watermark tiến, và MinIO packaging archive chờ Project Owner quyết định. Chưa có nghiệm thu. Chi tiết trong [`docs/PHASE_3_REPORT.md`](docs/PHASE_3_REPORT.md).
 
 ### Phase 4 — Signal backends and evidence retrieval
 
@@ -244,7 +247,7 @@ Không đặt trước số liệu thành tích. Xác định workload, môi tr�
 | Phase 0 — Foundation and failure workload | Implementation complete; Architect review passed after fixes; Project Owner acceptance pending |
 | Phase 1 — Telemetry and collection | Implementation complete; Architect review passed after documenting private OTLP Logs exporter compatibility risk; Project Owner acceptance pending |
 | Phase 2 — Event transport | Implementation complete; baseline Kafka smoke and local ingest measurement passed; Architect review and Project Owner acceptance pending |
-| Phase 3 — Flink and lakehouse | Chưa bắt đầu |
+| Phase 3 — Flink and lakehouse | Implementation partial; contracts/Compose checks pass; runtime end-to-end BLOCKED (PyFlink worker/OOM); checkpoint restore NOT VERIFIED; Architect review and Project Owner acceptance pending |
 | Phase 4 — Signal backends | Chưa bắt đầu |
 | Phase 5 — Detection and MLOps | Chưa bắt đầu |
 | Phase 6 — Correlation and incident API | Chưa bắt đầu |

@@ -1,0 +1,14 @@
+name: aiops
+
+# Canonical entrypoint for the supported local modes.
+#
+#   docker compose --profile phase3 up -d --build     # Kafka -> Flink -> Iceberg
+#   docker compose --profile streaming up -d --build  # Kafka + Collector only
+#
+# A bare `docker compose up` selects no service: every included service has an
+# explicit profile. The Phase 0-1 demo keeps its direct command
+# (`docker compose -f collector/compose.yaml up -d`) because it uses a different
+# Collector image/configuration on the same host port as the streaming/phase3
+# Collector, so the two modes cannot share one canonical profile safely.
+include:
+  - path: phase3/compose.yaml

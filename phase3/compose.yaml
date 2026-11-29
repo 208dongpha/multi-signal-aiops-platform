@@ -1,0 +1,146 @@
+include:
+  - ../collector/streaming.compose.yaml
+
+services:
+  kafka:
+    profiles: [streaming, phase3]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server broker:19092 >/dev/null 2>&1",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  otel-collector:
+    profiles: [streaming, phase3]
+
+  kafka-init:
+    image: apache/kafka:4.1.2
+    profiles: [phase3]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        for topic in aiops.otlp.logs.v1 aiops.otlp.metrics.v1 aiops.otlp.traces.v1; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:19092 \
+            --create --if-not-exists --topic "$$topic" --partitions 1 \
+            --replication-factor 1 --config retention.ms=604800000
+        done
+    restart: "no"
+
+  minio:
+    image: bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
+    profiles: [phase3]
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-aiopslocal}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-aiopslocalonly}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - phase3-minio-data:/bitnami/minio/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  polaris:
+    image: apache/polaris:1.9.0
+    profiles: [phase3]
+    environment:
+      POLARIS_BOOTSTRAP_CREDENTIALS: "POLARIS,${POLARIS_CLIENT_ID:-root},${POLARIS_CLIENT_SECRET:-aiopslocalonly}"
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-aiopslocal}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-aiopslocalonly}
+      AWS_REGION: us-east-1
+      polaris.features."ALLOW_INSECURE_STORAGE_TYPES": "true"
+      polaris.features."SUPPORTED_CATALOG_STORAGE_TYPES": '["S3"]'
+      polaris.features."ALLOW_OVERLAPPING_CATALOG_URLS": "true"
+      polaris.readiness.ignore-severe-issues: "true"
+      quarkus.log.file.enabled: "false"
+      quarkus.otel.sdk.disabled: "true"
+    ports:
+      - "127.0.0.1:8181:8181"
+      - "127.0.0.1:8182:8182"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8182/q/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  phase3-bootstrap:
+    build:
+      context: .
+      dockerfile: flink/Dockerfile
+    image: aiops-phase3-flink:2.2.1
+    profiles: [phase3]
+    depends_on:
+      minio:
+        condition: service_healthy
+      polaris:
+        condition: service_healthy
+    environment:
+      POLARIS_URI: http://polaris:8181/api/catalog
+      POLARIS_MANAGEMENT_URI: http://polaris:8181/api/management/v1
+      POLARIS_WAREHOUSE: ${POLARIS_WAREHOUSE:-aiops}
+      POLARIS_BUCKET: ${POLARIS_BUCKET:-warehouse}
+      POLARIS_CLIENT_ID: ${POLARIS_CLIENT_ID:-root}
+      POLARIS_CLIENT_SECRET: ${POLARIS_CLIENT_SECRET:-aiopslocalonly}
+      S3_ENDPOINT: http://minio:9000
+      S3_INTERNAL_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-aiopslocal}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-aiopslocalonly}
+      S3_REGION: us-east-1
+    volumes:
+      - ..:/job:ro
+    command: ["python", "/job/phase3/bootstrap.py"]
+    restart: "no"
+
+  phase3-job:
+    image: aiops-phase3-flink:2.2.1
+    profiles: [phase3]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      phase3-bootstrap:
+        condition: service_completed_successfully
+    user: "0:0"
+    environment:
+      KAFKA_BOOTSTRAP: broker:19092
+      PYTHONPATH: /job
+      JVM_ARGS: "-Xmx3g"
+      KAFKA_GROUP_ID: ${KAFKA_GROUP_ID:-aiops-phase3}
+      KAFKA_STARTUP_MODE: ${KAFKA_STARTUP_MODE:-earliest-offset}
+      POLARIS_URI: http://polaris:8181/api/catalog
+      POLARIS_WAREHOUSE: ${POLARIS_WAREHOUSE:-aiops}
+      POLARIS_CLIENT_ID: ${POLARIS_CLIENT_ID:-root}
+      POLARIS_CLIENT_SECRET: ${POLARIS_CLIENT_SECRET:-aiopslocalonly}
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-aiopslocal}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-aiopslocalonly}
+      CHECKPOINT_DIR: file:///checkpoints
+      ICEBERG_DB: ${ICEBERG_DB:-phase3}
+      RESTORE_FROM: ${RESTORE_FROM:-}
+      RESTORE_IGNORE_UNCLAIMED_STATE: ${RESTORE_IGNORE_UNCLAIMED_STATE:-false}
+      WINDOW_SECONDS: ${WINDOW_SECONDS:-10}
+      ALLOWED_LATENESS_SECONDS: ${ALLOWED_LATENESS_SECONDS:-5}
+      OUT_OF_ORDERNESS_SECONDS: ${OUT_OF_ORDERNESS_SECONDS:-5}
+      DEDUP_TTL_MINUTES: ${DEDUP_TTL_MINUTES:-10}
+      BOUNDED: ${BOUNDED:-0}
+      PIPELINE_RUN_ID: ${PIPELINE_RUN_ID:-}
+      HADOOP_CLASSPATH: /opt/phase3/jars/iceberg-flink-runtime-2.2-1.12.0.jar:/opt/phase3/jars/iceberg-aws-bundle-1.12.0.jar:/opt/phase3/jars/flink-shaded-hadoop-2-uber-2.8.3-10.0.jar:/opt/phase3/jars/flink-sql-connector-kafka-5.1.0-2.2.jar
+    volumes:
+      - ..:/job:ro
+      - phase3-checkpoints:/checkpoints
+    command: ["python", "/job/phase3/job.py"]
+    restart: unless-stopped
+
+volumes:
+  phase3-minio-data:
+  phase3-checkpoints:

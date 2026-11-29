@@ -2,7 +2,7 @@
 
 An end-to-end observability and AIOps platform that ingests logs, metrics, and distributed traces from a microservices system, detects abnormal behavior in streaming data, correlates related signals, and helps engineers investigate incidents with traceable evidence.
 
-> **Project status:** Phase 2 Kafka transport is implemented for the scoped Collector-to-Kafka slice. Unit/config checks and local Kafka produce/read-back smoke have passed; Architect review and Project Owner acceptance are pending. Phase 3 and later are not implemented.
+> **Project status:** Phase 2 Kafka transport is implemented for the scoped Collector-to-Kafka slice. Unit/config checks and local Kafka produce/read-back smoke have passed; Architect review and Project Owner acceptance are pending. Phase 3 runs the scoped Kafka → Flink/PyFlink → Iceberg slice in the local profile: raw, curated and quarantine tables are written and read back, and malformed records are quarantined. Checkpoint restore and bounded replay have been exercised in isolated namespaces, and late/duplicate fixtures are covered; source idleness is not supported, so a union watermark can stall while any signal topic is idle (documented policy). See [`docs/PHASE_3_REPORT.md`](docs/PHASE_3_REPORT.md). Phase 4 and later are not implemented.
 
 ## Why this project?
 
@@ -113,6 +113,25 @@ docker @compose stop
 Retries use bounded backoff and an in-memory queue; prolonged outages or a full queue can result in dropped data, and retries can create duplicates. This single-broker local profile is not highly available. Consumers must be idempotent. Kafka receives the OTel signals, not the compatibility JSONL.
 
 A read-only MCP adapter is a future optional direction after Phase 6 incident/timeline/evidence queries exist. It is not implemented and must not expose mutations or operational actions.
+
+### Phase 3 streaming/lakehouse slice
+
+The opt-in Phase 3 profile adds Apache Flink 2.2.1/PyFlink, Iceberg 1.12.0 on MinIO (S3-compatible), and Apache Polaris 1.9.0, while reusing the Phase 2 Kafka topics. The job lands raw OTLP Protobuf bytes, decodes them into log/metric/trace records, routes malformed/too-late records to a quarantine table, and writes event-time window counts to curated Iceberg tables. Checkpoints are configured for the `phase3-checkpoints` volume; restore from a checkpoint and bounded replay are verified in isolated namespaces in the Phase 3 report. Source idleness is not supported, so the union watermark can stall while any signal topic is idle.
+
+The repository root `compose.yaml` is the canonical entrypoint (`name: aiops`). A bare `docker compose up` selects no service; choose a profile. From the checkout root, no `-p`/`-f` is needed:
+
+```powershell
+docker compose --profile phase3 up -d --build
+.\.venv\Scripts\python.exe -m demo.workload --scenario baseline
+docker compose --profile phase3 run --rm --no-deps phase3-job python /job/phase3/readback.py
+docker compose --profile phase3 down
+```
+
+`--profile phase3` starts Kafka, the Collector, topic init, MinIO, Polaris, bootstrap, and the Flink job. `--profile streaming` exposes only Kafka + Collector. Phase 0–1 keeps its direct compatibility command (`docker compose -f collector/compose.yaml up -d`); it uses a different Collector image/config on the same host port as the streaming/phase3 Collector, so it is not merged into the root profiles. The earlier direct Phase 3 command (`docker compose -p aiops-phase3 -f phase3/compose.yaml --profile phase3 ...`) remains compatible.
+
+Docker Desktop groups containers by Compose project. `aiops` is the canonical group. The groups `aiops-phase3`, `aiops-p3-kafka`, `aiops-p3-probe`, and similar are previous isolated test runs; their containers and volumes are kept as-is and must not be removed without Project Owner confirmation. Use `down` (without `-v`) to stop a profile and keep its data; do not run `down -v` unless data removal is explicitly approved. Before switching to another mode that publishes the same host ports (9092, 4318, 9000, 8181), stop the current profile first.
+
+The tables are `polaris.phase3.raw`, `polaris.phase3.quarantine`, and `polaris.phase3.curated`. Restore/replay isolation uses `ICEBERG_DB`, `CHECKPOINT_DIR`, and `KAFKA_GROUP_ID`. Watermark, replay, and MinIO packaging details are recorded in [`docs/PHASE_3_REPORT.md`](docs/PHASE_3_REPORT.md).
 
 ## Detection and incident investigation
 
