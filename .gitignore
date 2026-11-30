@@ -8,3 +8,4 @@ venv/
 output/
 *.jsonl
 *.run.json
+/docs/PHASE_*_REPORT.md

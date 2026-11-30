@@ -133,7 +133,7 @@ Môi trường phát triển có thể bắt đầu bằng Docker Compose. Kuber
 
 **Phụ thuộc:** Phase 2.
 
-**Trạng thái hiện tại:** Implementation của slice Phase 3 chạy end-to-end trong profile local: raw/curated/quarantine ghi và đọc lại được, malformed/duplicate/late fixture có hành vi được kiểm chứng, restore từ checkpoint và bounded replay chạy trong namespace tách biệt. Mỗi signal có watermark/window độc lập nên topic im lặng không chặn signal khác; signal hoàn toàn im lặng vẫn cần event mới cùng topic hoặc bounded completion để đóng window của nó. Late event chỉ bị quarantine sau khi watermark của chính signal đó tiến. Topology per-signal không restore được checkpoint của bản union cũ (upgrade path đã ghi trong report). MinIO packaging archive chờ Project Owner quyết định. Chưa có nghiệm thu. Chi tiết trong [`docs/PHASE_3_REPORT.md`](docs/PHASE_3_REPORT.md).
+**Trạng thái hiện tại:** Implementation của slice Phase 3 chạy end-to-end trong profile local: raw/curated/quarantine ghi và đọc lại được, malformed/duplicate/late fixture có hành vi được kiểm chứng, restore từ checkpoint và bounded replay chạy trong namespace tách biệt. Mỗi signal có watermark/window độc lập nên topic im lặng không chặn signal khác; signal hoàn toàn im lặng vẫn cần event mới cùng topic hoặc bounded completion để đóng window của nó. Late event chỉ bị quarantine sau khi watermark của chính signal đó tiến. Topology per-signal không restore được checkpoint của bản union cũ (upgrade path đã ghi trong report). MinIO packaging archive chờ Project Owner quyết định. Chưa có nghiệm thu.
 
 ### Phase 4 — Signal backends and evidence retrieval
 
@@ -149,7 +149,7 @@ Môi trường phát triển có thể bắt đầu bằng Docker Compose. Kuber
 
 **Đầu ra:** `phase4/` (Compose, collector, OpenSearch template, Prometheus, Tempo, Grafana provisioning/dashboard, evidence/history helper), `tests/test_phase4_config.py`, runbook và báo cáo Phase 4.
 
-**Nghiệm thu:** Một request synthetic `http_5xx` được điều tra xuyên metric → log → trace trong cùng khoảng thời gian; log OpenSearch mang trace ID; Tempo trả cùng trace với span gateway/orders/inventory; Prometheus histogram cumulative và label bounded; lịch sử Iceberg raw tái lập curated aggregate. Đã chạy thực tế; kết quả chi tiết trong `docs/PHASE_4_REPORT.md`.
+**Nghiệm thu:** Một request synthetic `http_5xx` được điều tra xuyên metric → log → trace trong cùng khoảng thời gian; log OpenSearch mang trace ID; Tempo trả cùng trace với span gateway/orders/inventory; Prometheus histogram cumulative và label bounded; lịch sử Iceberg raw tái lập curated aggregate. Đã chạy thực tế.
 
 **Phụ thuộc:** Phase 1–3.
 

@@ -125,7 +125,7 @@ Rejected for the baseline: transparent deterministic behavior and traceable evid
 - **Verified sources:** Collector `0.143.0` exposes `opensearch`, `prometheus`, `otlp`, and `kafka` exporters; OpenSearch SS4O log schema uses `traceId`/`spanId` and `resource`/`attributes`; Prometheus exporter documents `resource_to_telemetry_conversion` and histogram/label normalization; Tempo and Grafana images/configs were pulled and booted locally.
 - **Runtime evidence:** `http_5xx` smoke produced Prometheus 3 requests/3 errors, an OpenSearch log with the trace ID, and the same Tempo trace with 6 spans across gateway/orders/inventory. Grafana datasources and dashboard loaded. A bounded Phase 3 job followed by `history_check.py` reproduced curated window counts from Iceberg raw for all three services.
 - **Limitations:** OpenSearch exporter drops logs during a backend/DNS outage (Kafka raw remains for replay); Tempo TraceQL search is not available in this local monolithic configuration (trace-by-ID works); Prometheus is a bounded-retention serving store; Phase 4 and Phase 3 are run sequentially on small hosts.
-- **Status:** implementation scoped complete; Architect review has not passed and Project Owner acceptance is pending. See `docs/PHASE_4_REPORT.md`.
+- **Status:** scoped implementation and Architect review are complete; Project Owner acceptance is pending.
 
 ## Approval
 
@@ -144,5 +144,5 @@ Overall Project Owner decision for this proposal: **Pending**. The scoped Phase 
 - **Scoped candidate, not a final stack approval:** Apache Flink `2.2.1`/PyFlink `2.2.1`, Kafka SQL connector `5.1.0-2.2`, Iceberg `1.12.0` (`iceberg-flink-runtime-2.2`), Polaris `1.9.0`, and MinIO as the S3-compatible store. Kafka remains the accepted Phase 2 broker.
 - **Verified compatibility sources:** Flink 2.2.1 Kafka connector documentation identifies `5.1.0-2.2`; Maven metadata publishes `iceberg-flink-runtime-2.2` 1.12.0 and PyPI publishes `apache-flink` 2.2.1 for Python 3.9–3.12.
 - **MinIO packaging caveat:** the upstream `minio/minio` Docker repository and Quay/GHCR images were not pullable in the verification environment; the current Compose profile uses the archived Bitnami-packaged MinIO image `2025.5.24` by digest. Project Owner must decide whether this packaging is acceptable or supply a supported MinIO image/source.
-- **Status:** implementation is partial; unit/contract tests and Compose configuration checks pass, but the PyFlink job has not completed an end-to-end Iceberg write/read-back and checkpoint restore is unverified. See `docs/PHASE_3_REPORT.md`.
+- **Status:** the local profile has verified Iceberg write/read-back, bounded replay, and checkpoint restore. Project Owner acceptance is pending.
 - **Not approved:** Flink/Iceberg/Polaris as the final end-to-end stack, later phases, production availability, or exactly-once delivery claims.

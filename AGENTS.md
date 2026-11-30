@@ -125,7 +125,7 @@ Tùy thay đổi, cập nhật một hoặc nhiều mục:
 - `README.md`: overview, kiến trúc, trạng thái, cách chạy/demo hoặc giới hạn công khai.
 - `description.md`: phase status, scope, dependency, acceptance criteria và quyết định thiết kế.
 - Tài liệu cụ thể dưới `docs/`: setup, schema, runbook, benchmark, API hoặc troubleshooting.
-- Phase report dưới `docs/PHASE_<N>_REPORT.md` khi kết thúc phase.
+- Báo cáo review và nghiệm thu phase lưu local tại `docs/PHASE_<N>_REPORT.md`; không stage, commit hoặc push các báo cáo này. Gửi Project Owner đường dẫn file local khi bàn giao.
 
 Không ghi phần chưa làm như đã hoàn thành. Nêu rõ tài liệu đã cập nhật và trạng thái/quyết định nào còn chờ Project Owner; không dùng report owner-facing làm prompt yêu cầu review.
 
