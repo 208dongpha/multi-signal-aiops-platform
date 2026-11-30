@@ -16,7 +16,7 @@ Phase 3 được triển khai theo candidate Flink/PyFlink + Iceberg/Polaris mà
 - `requirements.txt`: thêm `opentelemetry-proto==1.44.0` cho decode/test.
 - `README.md`, `description.md`, ADR-0001: ghi nhận scoped Phase 3 và trạng thái.
 
-**Trạng thái tổng hợp:** profile local `phase3` chạy trong Compose project `aiops`. Raw, curated và quarantine đã được ghi vào Iceberg và đọc lại. Fixture runtime đã xác minh dữ liệu đến muộn và trùng; checkpoint restore và bounded replay đã chạy trong các bài kiểm tra riêng. Chưa có Architect review pass và chưa có Project Owner acceptance.
+**Trạng thái tổng hợp:** profile local `phase3` chạy trong Compose project `aiops`. Raw, curated và quarantine đã được ghi vào Iceberg và đọc lại. Mỗi signal có pipeline watermark/window độc lập; regression logs-only xác nhận window log đóng khi metric/trace rỗng. Fixture runtime đã xác minh dữ liệu đến muộn và trùng; checkpoint restore và bounded replay đã chạy trong các bài kiểm tra riêng, restore trên topology mới cũng đã chạy. Chưa có Architect review pass và chưa có Project Owner acceptance.
 
 ## 2. Quyết định và phiên bản
 
@@ -25,10 +25,10 @@ Phase 3 được triển khai theo candidate Flink/PyFlink + Iceberg/Polaris mà
 - Iceberg `1.12.0`, `iceberg-flink-runtime-2.2` và `iceberg-aws-bundle`.
 - Polaris `1.9.0`; Kafka `4.1.2` Phase 2; MinIO đóng gói bởi Bitnami `2025.5.24` (digest pin) do upstream image không pull được.
 - `flink-shaded-hadoop-2-uber:2.8.3-10.0` chỉ để cung cấp `org.apache.hadoop.conf.Configuration` cho Iceberg catalog factory.
-- Watermark: khai báo trong DDL của Kafka decode source, `WATERMARK FOR event_ts AS event_ts - INTERVAL '5' SECOND`, tức bounded out-of-orderness 5 giây trên Kafka record timestamp; window 10 giây, allowed lateness 5 giây.
-- **Chính sách thời gian:** window dùng OTLP event time (`timeUnixNano`/`start_time_unix_nano`), watermark dùng Kafka record timestamp. Với collector chạy gần real-time, hai giá trị lệch vài trăm ms đến vài giây; có thể chấp nhận. Với backlog/replay, Kafka timestamp là thời điểm append/ingest (giữ nguyên khi replay nếu topic dùng `CreateTime`), nên event lịch sử có thể bị coi là quá muộn nếu watermark đã vượt qua window của nó. Đã kiểm chứng: event có event time cũ 10 phút nhưng Kafka timestamp hiện tại bị quarantine `too_late` khi watermark đã tiến.
-- **Giới hạn watermark union:** ba signal source (log/metric/trace) được union; watermark của union là **min** của ba nguồn. Nếu một topic không có record, watermark đứng yên và window không đóng dù hai topic còn lại có dữ liệu. Không có idleness để bỏ qua nguồn im lặng. Hệ quả: (a) curated trễ cho đến khi cả ba signal có record mới; (b) late event đến trong lúc watermark đứng yên không bị quarantine mà được nhận vào window cũ và phát ra khi watermark tiến. Đây là hành vi thực tế đã quan sát trong fixture.
-- Idleness: **không áp dụng được** trên đường Table→DataStream của Flink 2.2.1/PyFlink trong môi trường này; không còn control `IDLENESS_SECONDS` trong Compose/job và không tuyên bố idleness tạo `MAX_WATERMARK`.
+- Watermark: khai báo trong DDL của từng Kafka decode source, `WATERMARK FOR event_ts AS event_ts - INTERVAL '5' SECOND`, tức bounded out-of-orderness 5 giây trên Kafka record timestamp; window 10 giây, allowed lateness 5 giây.
+- **Chính sách thời gian:** window dùng OTLP event time (`timeUnixNano`/`start_time_unix_nano`), watermark dùng Kafka record timestamp. Với collector chạy gần real-time, hai giá trị lệch vài trăm ms đến vài giây; có thể chấp nhận. Với backlog/replay, Kafka timestamp là thời điểm append/ingest (giữ nguyên khi replay nếu topic dùng `CreateTime`), nên event lịch sử có thể bị coi là quá muộn nếu watermark đã vượt qua window của nó. Đã kiểm chứng: event có event time cũ 10 phút nhưng Kafka timestamp hiện tại bị quarantine `too_late` khi watermark của chính signal đó đã tiến.
+- **Pipeline độc lập theo signal:** mỗi signal (log/metric/trace) có decode → valid → dedup → window aggregate → late detector riêng; raw vẫn là SQL `UNION ALL`, và chỉ **output** (aggregate + quarantine) được union sau các operator time-sensitive. Vì vậy watermark của một topic im lặng không chặn window của hai topic còn lại. Giới hạn còn lại: một signal hoàn toàn im lặng vẫn cần một event mới cùng topic (hoặc bounded completion) để đóng window của chính nó, vì không dùng global idleness/wall clock.
+- Idleness: **không dùng**; `WatermarkStrategy.with_idleness`/`table.exec.source.idle-timeout` không có tác dụng trên đường Table→DataStream của Flink 2.2.1/PyFlink trong môi trường này. Không còn control `IDLENESS_SECONDS` trong Compose/job và không tuyên bố idleness tạo `MAX_WATERMARK`.
 - Dedup theo `signal_id` (SHA-256 nội dung signal) với state TTL 10 phút; giới hạn: state TTL không đảm bảo dedup vô hạn, restart có thể làm mất cửa sổ dedup.
 - Checkpoint 5 giây, `state.checkpoints.dir=file:///checkpoints`, externalized RETAIN_ON_CANCELLATION; bằng chứng restore/replay và giới hạn được ghi ở phần kiểm tra runtime.
 - Raw được chiếu bằng Kafka Table/SQL: literal signal/topic, metadata, `TO_BASE64(payload)` lưu ở cột `payload_b64` (Iceberg STRING), `SHA256(payload_b64)` và độ dài bytes tính từ base64; không dùng Python/Beam cho raw. Bytes khôi phục được bằng base64 decode; hash là hash của base64 encoding.
@@ -65,12 +65,15 @@ Không sửa `demo/`, `collector/` hay hành vi Kafka Phase 2.
 | Restore từ checkpoint | Job A (`phase3_restore`, job id `6e91d3...`) dừng sau checkpoint 18; job B restore `file:///checkpoints/restore/6e91.../chk-18`; log: `Starting job 07e0cb... from savepoint`, `Restoring job ... from Savepoint 18`, cả 6 Kafka source split enumerator restore; job B chạy tiếp và curated tăng 0 → 9 sau workload mới | PASS |
 | Bounded replay namespace tách biệt | `ICEBERG_DB=phase3_replay`, `BOUNDED=1`, group `replay`; read-back raw 51 log / 561 metric / 42 trace, curated 16 dòng, quarantine 1 | PASS |
 | Duplicate fixture (cùng payload, khác Kafka offset) | Hai OTLP log giống nhau gửi cách 2 giây; raw nhận 2 record, curated `svc-dedup-fixture` chỉ 1 record | PASS |
-| Late fixture | Event `svc-late3-fixture` có event time cũ 10 phút, gửi sau khi watermark đã tiến → quarantine `too_late` 1 record; các late event gửi khi watermark đứng yên bị nhận vào window cũ (xem giới hạn union) | PASS (có điều kiện) / hành vi giới hạn đã ghi |
+| Late fixture | Event `svc-late3-fixture` có event time cũ 10 phút, gửi sau khi watermark đã tiến → quarantine `too_late` 1 record; trên topology per-signal, late event chỉ bị quarantine khi watermark của chính signal đó đã tiến | PASS (có điều kiện) |
 | Namespace/checkpoint isolation | `ICEBERG_DB` + `CHECKPOINT_DIR` + `KAFKA_GROUP_ID` tách biệt cho fixture/replay/restore; không xoá bảng/volume, không ghi vào `phase3` | PASS |
 | Canonical root Compose | Root `compose.yaml` (`name: aiops`) include định nghĩa hiện có; `docker compose config --format json` trả `name=aiops`; `--profile streaming config --services` chỉ `kafka,otel-collector`; `docker compose up -d` không profile trả "no service selected" và không tạo container; `docker compose --profile phase3 up -d --build` boot `aiops-kafka-1`, `aiops-otel-collector-1`, `aiops-minio-1`, `aiops-polaris-1`, `aiops-kafka-init-1`, `aiops-phase3-bootstrap-1`, `aiops-phase3-job-1` | PASS |
 | Checkpoint/restart/replay tổng quát | Restore đã chạy từ checkpoint; chưa kiểm chứng exactly-once hay replay sau crash giữa chừng | PASS (restore) / NOT VERIFIED (exactly-once) |
-| Too-late runtime quarantine | Fixture late khi watermark đã tiến vào `quarantine.too_late`; hành vi khi watermark đứng yên đã ghi rõ | PASS (có điều kiện) |
-| Idleness window closure | Idleness không đẩy watermark trên đường Table→DataStream; watermark union là min ba nguồn | FAIL (không hỗ trợ) |
+| Per-signal watermark regression (logs-only) | Isolated project `aiops-p3-wm2`; raw log 2 / metric 0 / trace 0; gửi log thứ hai để tiến watermark log; curated `svc-wm-fixture` log 1 xuất hiện khi metric/trace vẫn rỗng | PASS |
+| Malformed + too-late trên topology mới | Cùng project: raw log 4; quarantine `protobuf_decode_error` 1, `too_late` 1; curated `svc-wm-fixture` log 2; không có metric/trace | PASS |
+| Restore trên topology per-signal | Job `d78be976...` checkpoint 34 → restore job `761e9d46...`: log `Restoring job ... from Savepoint 34`; gửi log mới, curated tăng lên 3 | PASS |
+| Checkpoint topology cũ | Restore `chk-119` của topology union cũ vào topology mới bị từ chối: `Cannot map checkpoint/savepoint state ... operator is not available in the new program`; default `RESTORE_IGNORE_UNCLAIMED_STATE=false` | PASS (fail rõ ràng, không silent skip) |
+| Idleness window closure | Không dùng global idleness; một signal hoàn toàn im lặng cần event mới cùng topic hoặc bounded completion để đóng window của nó | FAIL/giới hạn đã ghi (không ảnh hưởng signal khác) |
 | MinIO chính thức pullable | `minio/minio` Docker Hub denied/not found; Quay 401; GHCR denied; binary `dl.min.io` HTTP 410 | **BLOCKED** |
 
 Ghi chú: raw là append log của từng lần chạy pipeline. Các lần chạy bounded/unbounded lặp lại đọc lại offset cũ nên số record raw lớn hơn số offset duy nhất; không có tuyên bố exactly-once.
@@ -136,13 +139,13 @@ Fixture gửi OTLP/HTTP JSON trực tiếp tới collector (4318):
 
 - **Duplicate:** hai payload log giống hệt (cùng `timeUnixNano`, trace/span, body, attributes) gửi cách 2 giây. Raw nhận 2 Kafka record (offset khác nhau); `curated` cho `svc-dedup-fixture` chỉ có `records = 1` → dedup theo `signal_id` hoạt động.
 - **Late:** log `svc-late3-fixture` có `timeUnixNano` cũ 10 phút, gửi sau khi watermark đã tiến; `quarantine_by_reason = too_late: 1`, không có curated row cho service này.
-- **Late trong lúc watermark đứng yên:** hai late fixture đầu (`svc-late-fixture`, `svc-late2-fixture`) được gửi khi topic metric/trace chưa có record. Watermark union = min ba nguồn nên vẫn ở `MIN`; `LateDetector` không thấy late, event được nhận vào window cũ và chỉ phát ra khi watermark tiến. Đây là hành vi thực tế, không phải bug che giấu.
+- Các fixture duplicate/late ban đầu chạy trên topology union cũ; regression cho topology per-signal mới nằm ở §5f.
 
 **Chính sách đã xác nhận:** window dùng OTLP event time; watermark dùng Kafka record timestamp. Với traffic gần real-time, chênh lệch nhỏ và chấp nhận được. Với backlog/replay:
 - Nếu Kafka giữ `CreateTime` (mặc định), replay tái hiện timestamp gốc → watermark tiến theo lịch sử, hành vi gần với lần chạy đầu.
 - Nếu topic dùng `LogAppendTime` hoặc event được phát lại với timestamp mới, event lịch sử có thể bị coi là quá muộn và vào `too_late`.
 - Event có event time cũ nhưng Kafka timestamp mới (ví dụ backfill qua collector) bị quarantine nếu watermark đã vượt `window_end + lateness`.
-- Watermark union là min của log/metric/trace; một signal im lặng giữ watermark và làm trễ/không đóng window. Không có idleness để bỏ qua nguồn im lặng.
+- Watermark được tính riêng cho từng signal; một topic im lặng không ảnh hưởng window của signal khác. Late event chỉ bị quarantine khi watermark của chính signal đó đã tiến; nếu signal im lặng, late event có thể được nhận vào window cũ cho đến khi có event mới cùng topic.
 
 ### 5e. Canonical root Compose và boot thực tế
 
@@ -158,11 +161,28 @@ Thiết kế: root `compose.yaml` đặt `name: aiops` và `include: phase3/comp
 
 Trước khi boot root, chỉ dừng project test đang hoạt động `aiops-phase3` (containers) để giải phóng cổng; volumes `aiops-phase3_*` được giữ nguyên. Root boot dùng project `aiops` và volume mới `aiops_*`; không xoá dữ liệu của bất kỳ group cũ nào.
 
+### 5f. Regression watermark per-signal (topology mới)
+
+Project tách biệt `aiops-p3-wm2` (root compose, `-p aiops-p3-wm2`, volume mới), canonical `aiops` chỉ bị stop containers trước đó; không xoá volume.
+
+| Fixture/bước | Kết quả |
+|---|---|
+| Hai OTLP log `svc-wm-fixture` ở T và T+25s; metric/trace topic rỗng | Raw `log=2, metric=0, trace=0`; curated `svc-wm-fixture` log = 1 sau log thứ hai (window log đóng mà không cần metric/trace) |
+| Malformed `not-protobuf` vào topic log | Quarantine `protobuf_decode_error = 1` |
+| Late log event time now-600s sau khi watermark log đã tiến | Quarantine `too_late = 1` |
+| Tổng sau malformed + late | Raw log = 4; curated log = 2; không có metric/trace; quarantine đúng 2 reason |
+| Restore topology mới | Job `d78be97608d56b92a73bfa5b3b95f26a`, checkpoint `chk-34`; restore job `761e9d462fa0ae5d2e48c0ec3c8a4887`: `Restoring job ... from Savepoint 34`; gửi log mới: raw 5, curated 2 (window chưa đóng), gửi thêm log: raw 6, curated 3 |
+| Checkpoint topology cũ | Restore `chk-119` của topology union cũ bị từ chối: `Cannot map checkpoint/savepoint state ... operator is not available in the new program` |
+
+Ghi chú: sau restore, log đầu tiên chưa làm curated tăng vì window của chính signal log cần một event mới cùng topic để tiến watermark; đây là giới hạn đã công bố, không phải cross-topic stall. Test runtime đã stop; volume `aiops-p3-wm2_*` giữ nguyên; canonical `aiops` được start lại với code mới.
+
 ## 6. Hạn chế và blocker còn lại
 
 **Canonical root Compose:** `compose.yaml` ở checkout root dùng `name: aiops` và `include` các file hiện có; không lặp định nghĩa. Lệnh chuẩn: `docker compose --profile phase3 up -d --build` (không `-p`/`-f`). `docker compose up` không profile không chọn service. `--profile streaming` chỉ bật Kafka + Collector. Phase 0–1 giữ lệnh trực tiếp `docker compose -f collector/compose.yaml up -d` vì dùng Collector image/config khác trên cùng cổng 4318, không thể gộp an toàn vào profile root. Các project cũ `aiops-phase3`, `aiops-p3-kafka`, `aiops-p3-probe` là test tách biệt trước đây; containers đã dừng, volumes/giữ nguyên, không xoá nếu chưa có xác nhận của Project Owner. Khi chuyển mode dùng chung cổng (9092, 4318, 9000, 8181), stop profile hiện tại trước; dùng `down` không `-v`.
 
-**Watermark union và idleness:** watermark không tự nhảy lên `MAX` khi topic im lặng; window đang mở chỉ đóng khi cả ba signal source cùng tiến watermark vượt `window_end + lateness`. Nếu một signal không có record, curated có thể trễ vô hạn và late event không bị quarantine. Đã bỏ control `IDLENESS_SECONDS`; không tuyên bố idleness tạo `MAX_WATERMARK`.
+**Watermark per-signal:** mỗi signal có watermark/window riêng, nên một topic im lặng không chặn window của signal khác. Giới hạn còn lại: một signal hoàn toàn im lặng vẫn cần event mới cùng topic (hoặc bounded completion) để đóng window của chính nó; không dùng global idleness/wall clock. Đã bỏ control `IDLENESS_SECONDS`; không tuyên bố idleness tạo `MAX_WATERMARK`.
+
+**Checkpoint compatibility:** topology per-signal đổi DAG so với bản union cũ. Với mặc định `RESTORE_IGNORE_UNCLAIMED_STATE=false`, Flink từ chối checkpoint cũ (`Cannot map checkpoint/savepoint state ... operator is not available in the new program`). Khởi chạy với `RESTORE_FROM` để trống và dùng `CHECKPOINT_DIR`, `KAFKA_GROUP_ID`, `ICEBERG_DB` mới để giữ các bảng append cũ nguyên vẹn. `earliest-offset` đọc lại dữ liệu còn giữ trong Kafka; `latest-offset` bắt đầu với dữ liệu mới và bỏ qua backlog, không khôi phục các cửa sổ còn mở. Checkpoint mới đã được restore trên cùng topology.
 
 **MinIO:** upstream `minio/minio` image, Quay, GHCR và binary đều không khả dụng trong môi trường này. Compose hiện dùng image MinIO do Bitnami đóng gói (archive) `2025.5.24`; đây không phải image upstream được hỗ trợ và cần Project Owner quyết định. Các lựa chọn:
 
@@ -171,7 +191,7 @@ Trước khi boot root, chỉ dừng project test đang hoạt động `aiops-ph
 3. Chấp thuận một S3-compatible store khác (ví dụ RustFS) như scoped local substitute.
 4. Dùng Polaris FILE storage thay cho S3 (mất kiểm chứng S3 path).
 
-**Checkpoint/recovery:** restore từ checkpoint đã chạy trong namespace tách biệt; chưa kiểm chứng exactly-once, replay sau crash giữa chừng, hoặc restore xuyên phiên bản DAG. Không tuyên bố exactly-once.
+**Checkpoint/recovery:** restore từ checkpoint đã chạy trên topology mới trong namespace tách biệt; checkpoint topology cũ bị từ chối rõ ràng. Chưa kiểm chứng exactly-once hoặc replay sau crash giữa chừng. Không tuyên bố exactly-once.
 
 **Too-late:** quarantine `too_late` đã kiểm chứng khi watermark tiến; hành vi khi watermark đứng yên (accept vào window cũ) đã ghi rõ ở §5d.
 
@@ -179,9 +199,9 @@ Trước khi boot root, chỉ dừng project test đang hoạt động `aiops-ph
 
 | Trạng thái | Kết luận |
 |---|---|
-| Implementation | **Scoped slice implemented** — raw/curated/quarantine chạy và đọc lại được; restore từ checkpoint và bounded replay đã chạy trong namespace tách biệt; duplicate/late fixture đã kiểm chứng. Giới hạn watermark union/idleness và exactly-once còn mở. |
-| Architect review | **Not passed** — chưa có review độc lập cho slice này. |
-| Project Owner acceptance | **Pending** — chưa có quyết định nghiệm thu Phase 3; cần quyết định về MinIO packaging và chấp nhận giới hạn watermark union. |
+| Implementation | **Scoped slice implemented** — raw/curated/quarantine chạy và đọc lại được; pipeline per-signal loại bỏ cross-topic watermark stall (regression logs-only PASS); restore từ checkpoint và bounded replay đã chạy trong namespace tách biệt; duplicate/late fixture đã kiểm chứng; checkpoint topology cũ bị từ chối rõ ràng. Giới hạn signal hoàn toàn im lặng và exactly-once còn mở. |
+| Architect review | **PASS cho bản sửa watermark** — đã đối chiếu diff và bằng chứng runtime, chạy lại 22 unit tests qua `uv` và kiểm tra Compose. Trạng thái này chỉ áp dụng cho bản sửa watermark. |
+| Project Owner acceptance | **Pending** — chưa có quyết định nghiệm thu Phase 3; cần quyết định về MinIO packaging và chấp nhận giới hạn signal hoàn toàn im lặng (cần event mới cùng topic/bounded completion). |
 
 Không có phase sau nào được bắt đầu.
 

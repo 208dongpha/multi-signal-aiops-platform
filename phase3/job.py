@@ -596,32 +596,77 @@ FROM (SELECT `partition`, `offset`, event_ts, TO_BASE64(payload) AS payload_b64 
 """
     )
 
-    decoded_ds = decoded_streams[0].union(*decoded_streams[1:])
-    valid_ds = decoded_ds.filter(lambda row: row[0] == "valid")
-    quarantine_base = decoded_ds.filter(lambda row: row[0] == "quarantine")
+    # Per-signal pipelines: a silent topic must not stall another signal's
+    # event-time windows. The union happens only after the time-sensitive
+    # operators (dedup, window aggregate, late detection); raw stays SQL.
+    agg_streams = []
+    quarantine_streams = []
+    for signal_type, decoded in zip(TOPICS, decoded_streams):
+        valid = decoded.filter(lambda row: row[0] == "valid").uid(
+            f"phase3-valid-{signal_type}"
+        )
+        decode_quarantine = (
+            decoded.filter(lambda row: row[0] == "quarantine")
+            .map(
+                lambda row: Row(
+                    row[22],
+                    row[1],
+                    row[16],
+                    row[17],
+                    row[18],
+                    row[19],
+                    row[3] // 1_000_000 if row[3] else None,
+                    row[20],
+                    row[21],
+                    row[23],
+                    run_now_ms,
+                    SCHEMA_VERSION,
+                ),
+                QUARANTINE_TYPE,
+            )
+            .uid(f"phase3-decode-quarantine-{signal_type}")
+        )
+        deduped = (
+            valid.key_by(lambda row: row[14])
+            .process(DedupFunction(env_int("DEDUP_TTL_MINUTES", 10)), ROW_TYPE)
+            .uid(f"phase3-dedup-{signal_type}")
+        )
+        aggregates = (
+            deduped.key_by(lambda row: f"{row[2]}|{row[1]}")
+            .process(TumblingAggregate(window_seconds * 1000, lateness_ms), AGG_TYPE)
+            .uid(f"phase3-window-{signal_type}")
+        )
+        late_detected = (
+            deduped.key_by(lambda row: f"{row[2]}|{row[1]}")
+            .process(LateDetector(window_seconds * 1000, lateness_ms), ROW_TYPE)
+            .uid(f"phase3-late-{signal_type}")
+        )
+        late_rows = (
+            late_detected.map(
+                lambda row: Row(
+                    "too_late",
+                    row[1],
+                    row[16],
+                    row[17],
+                    row[18],
+                    row[19],
+                    row[3] // 1_000_000 if row[3] else None,
+                    row[20],
+                    row[21],
+                    "event arrived after allowed lateness; raw remains replayable",
+                    run_now_ms,
+                    SCHEMA_VERSION,
+                ),
+                QUARANTINE_TYPE,
+            )
+            .uid(f"phase3-late-quarantine-{signal_type}")
+        )
+        agg_streams.append(aggregates)
+        quarantine_streams.extend([decode_quarantine, late_rows])
 
-    # Quarantine is derived from the full decoded stream; malformed/unsupported
-    # messages remain in raw and never lose their Kafka provenance. Timestamps
-    # cross the Python boundary as epoch millis and are converted in SQL: the
-    # DataStream->Table converter cannot accept SQL_TIMESTAMP datetimes for a
-    # TIMESTAMP/TIMESTAMP_LTZ column.
-    quarantine_ds = quarantine_base.map(
-        lambda row: Row(
-            row[22],
-            row[1],
-            row[16],
-            row[17],
-            row[18],
-            row[19],
-            row[3] // 1_000_000 if row[3] else None,
-            row[20],
-            row[21],
-            row[23],
-            run_now_ms,
-            SCHEMA_VERSION,
-        ),
-        QUARANTINE_TYPE,
-    )
+    aggregates = agg_streams[0].union(*agg_streams[1:])
+    quarantine_ds = quarantine_streams[0].union(*quarantine_streams[1:])
+
     quarantine_raw = t_env.from_data_stream(
         quarantine_ds,
         Schema.new_builder()
@@ -649,62 +694,6 @@ SELECT reason, signal_type, kafka_topic, kafka_partition, kafka_offset,
        TO_TIMESTAMP_LTZ(quarantined_at, 3) AS quarantined_at,
        schema_version
 FROM quarantine_raw
-"""
-    )
-
-    deduped = (
-        valid_ds.key_by(lambda row: row[14])
-        .process(DedupFunction(env_int("DEDUP_TTL_MINUTES", 10)), ROW_TYPE)
-    )
-    aggregates = deduped.key_by(lambda row: f"{row[2]}|{row[1]}").process(
-        TumblingAggregate(window_seconds * 1000, lateness_ms), AGG_TYPE
-    )
-    late_rows = deduped.key_by(lambda row: f"{row[2]}|{row[1]}").process(
-        LateDetector(window_seconds * 1000, lateness_ms), ROW_TYPE
-    ).map(
-        lambda row: Row(
-            "too_late",
-            row[1],
-            row[16],
-            row[17],
-            row[18],
-            row[19],
-            row[3] // 1_000_000 if row[3] else None,
-            row[20],
-            row[21],
-            "event arrived after allowed lateness; raw remains replayable",
-            run_now_ms,
-            SCHEMA_VERSION,
-        ),
-        QUARANTINE_TYPE,
-    )
-    late_raw = t_env.from_data_stream(
-        late_rows,
-        Schema.new_builder()
-        .column("reason", DataTypes.STRING())
-        .column("signal_type", DataTypes.STRING())
-        .column("kafka_topic", DataTypes.STRING())
-        .column("kafka_partition", DataTypes.INT())
-        .column("kafka_offset", DataTypes.BIGINT())
-        .column("kafka_timestamp", DataTypes.BIGINT())
-        .column("event_time", DataTypes.BIGINT())
-        .column("payload_sha256", DataTypes.STRING())
-        .column("payload_bytes", DataTypes.BIGINT())
-        .column("detail", DataTypes.STRING())
-        .column("quarantined_at", DataTypes.BIGINT())
-        .column("schema_version", DataTypes.STRING())
-        .build(),
-    )
-    t_env.create_temporary_view("late_raw", late_raw)
-    late_table = t_env.sql_query(
-        """
-SELECT reason, signal_type, kafka_topic, kafka_partition, kafka_offset,
-       TO_TIMESTAMP_LTZ(kafka_timestamp, 3) AS kafka_timestamp,
-       TO_TIMESTAMP_LTZ(event_time, 3) AS event_time,
-       payload_sha256, payload_bytes, detail,
-       TO_TIMESTAMP_LTZ(quarantined_at, 3) AS quarantined_at,
-       schema_version
-FROM late_raw
 """
     )
 
@@ -737,7 +726,6 @@ FROM agg_raw
     statement_set = t_env.create_statement_set()
     statement_set.add_insert(f"polaris.{db}.`raw`", raw_table)
     statement_set.add_insert(f"polaris.{db}.quarantine", quarantine_table)
-    statement_set.add_insert(f"polaris.{db}.quarantine", late_table)
     statement_set.add_insert(f"polaris.{db}.curated", agg_table)
     result = statement_set.execute()
     client = result.get_job_client()

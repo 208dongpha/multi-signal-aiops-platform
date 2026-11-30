@@ -217,7 +217,7 @@ class Phase3ContractTests(unittest.TestCase):
 
 
 class Phase3SourceContractTests(unittest.TestCase):
-    def test_raw_projection_is_sql_only_and_quarantine_uses_full_decoded_union(self):
+    def test_raw_projection_is_sql_only_and_pipelines_union_after_windows(self):
         source = (Path(__file__).resolve().parents[1] / "phase3" / "job.py").read_text(
             encoding="utf-8"
         )
@@ -225,9 +225,23 @@ class Phase3SourceContractTests(unittest.TestCase):
         self.assertIn("kafka_dec_{signal_type}", source)
         self.assertIn("TO_BASE64(payload)", source)
         self.assertNotIn("_raw_row", source)
-        self.assertIn("decoded_streams[0].union", source)
-        self.assertIn('valid_ds = decoded_ds.filter', source)
-        self.assertIn('quarantine_base = decoded_ds.filter', source)
+        # Each signal keeps its own decode/valid/dedup/late/window pipeline so a
+        # silent topic cannot stall another signal's event-time windows.
+        self.assertNotIn("decoded_ds = decoded_streams[0].union", source)
+        self.assertIn("for signal_type, decoded in zip(TOPICS, decoded_streams)", source)
+        self.assertIn("agg_streams.append(aggregates)", source)
+        self.assertIn(
+            "quarantine_streams.extend([decode_quarantine, late_rows])", source
+        )
+        # The output union must come after the window aggregate.
+        self.assertLess(
+            source.index("TumblingAggregate("),
+            source.index("aggregates = agg_streams[0].union"),
+        )
+        # Explicit operator ids keep the new topology stable for future restores.
+        self.assertIn('uid(f"phase3-dedup-{signal_type}")', source)
+        self.assertIn('uid(f"phase3-window-{signal_type}")', source)
+        self.assertIn('uid(f"phase3-late-{signal_type}")', source)
 
     def test_python_boundary_uses_long_and_sql_watermarks(self):
         source = (Path(__file__).resolve().parents[1] / "phase3" / "job.py").read_text(
