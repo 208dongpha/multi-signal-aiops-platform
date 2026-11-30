@@ -9,3 +9,6 @@ output/
 *.jsonl
 *.run.json
 /docs/PHASE_*_REPORT.md
+phase5/mlruns/
+phase5/out/
+phase5/.data/

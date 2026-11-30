@@ -2,7 +2,7 @@
 
 An end-to-end observability and AIOps platform that ingests logs, metrics, and distributed traces from a microservices system, detects abnormal behavior in streaming data, correlates related signals, and helps engineers investigate incidents with traceable evidence.
 
-> **Project status:** Phase 2 Kafka transport is implemented for the scoped Collector-to-Kafka slice. Unit/config checks and local Kafka produce/read-back smoke have passed; Architect review and Project Owner acceptance are pending. Phase 3 runs the scoped Kafka → Flink/PyFlink → Iceberg slice in the local profile: raw, curated and quarantine tables are written and read back, and malformed records are quarantined. Each signal now has its own decode/dedup/window/late pipeline, so a silent signal topic no longer stalls the other signals' windows; a fully idle signal still needs a later same-topic event (or bounded completion) to close its own windows. Checkpoint restore and bounded replay are exercised in isolated namespaces, and late/duplicate fixtures are covered. Phase 4 adds an opt-in signal-backend profile (OpenSearch logs, Prometheus metrics, Tempo traces, Grafana evidence dashboard) with a real `http_5xx` smoke and a Phase 3 historical cross-check; Architect review passed and Project Owner acceptance is pending. Phase 5 and later are not implemented.
+> **Project status:** Phase 2 Kafka transport is implemented for the scoped Collector-to-Kafka slice. Unit/config checks and local Kafka produce/read-back smoke have passed; Architect review and Project Owner acceptance are pending. Phase 3 runs the scoped Kafka → Flink/PyFlink → Iceberg slice in the local profile: raw, curated and quarantine tables are written and read back, and malformed records are quarantined. Each signal now has its own decode/dedup/window/late pipeline, so a silent signal topic no longer stalls the other signals' windows; a fully idle signal still needs a later same-topic event (or bounded completion) to close its own windows. Checkpoint restore and bounded replay are exercised in isolated namespaces, and late/duplicate fixtures are covered. Phase 4 adds an opt-in signal-backend profile (OpenSearch logs, Prometheus metrics, Tempo traces, Grafana evidence dashboard) with a real `http_5xx` smoke and a Phase 3 historical cross-check; Architect review passed and Project Owner acceptance is pending. Phase 5 adds a finite, reproducible feature/anomaly evaluation over actual Phase 3 OTLP history: a transparent baseline and a seeded Isolation Forest, evaluated on held-out runs with local MLflow tracking. Phase 6 and later are not implemented.
 
 ## Why this project?
 
@@ -158,6 +158,39 @@ docker compose --profile phase3 run --rm --no-deps -e ICEBERG_DB=phase4hist phas
 Recorded results: the `http_5xx` smoke takes the actual trace ID and scenario start/end from `run_scenario`, requires the OpenSearch log to match that trace and time window, requires Tempo's returned span IDs to match, and rejects metrics whose OTLP sample timestamp is outside the scenario observation window. Two consecutive runs (traces `e4e8a403...` and `5b1bd8d1...`) passed all checks: 3 requests/3 errors, 6 spans across gateway/orders/inventory. The historical check matched 16/16, 17/17, and 17/17 windows for gateway/orders/inventory from 244 raw rows. These are aggregate serving metrics, not per-request attribution.
 
 The profile binds only loopback (`4318`, `9200`, `9090`, `3200`, `3000`) and uses local-only credentials. OpenSearch uses `flat_object` for `resource`/`attributes`; Prometheus labels are bounded (`service_name`, `scenario_id`, `http_response_status_code`, `http_request_method`, `job`, `instance`, `exported_job`, `otel_scope_name`) with no trace/run/service-instance IDs. Limitations: OpenSearch drops logs queued during a backend outage (Kafka raw remains for replay), Tempo TraceQL search is not available in this monolithic/local setup (trace-by-ID works), and Prometheus is a bounded-retention serving store. Run Phase 4 and Phase 3 sequentially on small machines. See the [runbook](docs/PHASE_4_RUNBOOK.md) for commands and example queries.
+
+## Phase 5 feature and anomaly evaluation
+
+The opt-in Phase 5 evaluation derives versioned per-service/10-second event-time features from the actual Phase 3 Iceberg raw OTLP history. It does not use Phase 0 labels as inputs: run manifests provide evaluation-only scenario labels, and the split is by independent run IDs. Features cover request rate, error rate, trace latency p50/p95/p99, error-log counts/templates, failed spans, and retry/timeout signals where the actual OTLP records carry them. Rows include provenance (offsets/record counts/window) and sparse/missing flags.
+
+Install the Phase 5-only dependencies into the existing virtualenv, keep the Phase 3 profile running, generate labeled workload runs, export a bounded Iceberg database, extract features, and evaluate:
+
+```powershell
+uv pip install --python .venv\Scripts\python.exe -r phase5/requirements.txt
+
+docker compose --profile phase3 up -d kafka minio polaris kafka-init otel-collector phase3-bootstrap
+# Write one manifest per independent run, spaced > one 10s window apart:
+.\.venv\Scripts\python.exe -m demo.workload --scenario baseline --events C:\temp\phase5\labels\baseline-0.jsonl
+# ... baseline-1..7, http_5xx-0..1, latency-0..1, timeout_retry-0..1, dependency_failure-0..1
+
+docker compose --profile phase3 run --rm --no-deps -e BOUNDED=1 -e KAFKA_GROUP_ID=phase5 -e ICEBERG_DB=phase5 -e CHECKPOINT_DIR=file:///checkpoints/phase5 phase3-job
+docker compose --profile phase3 run --rm --no-deps -v C:\temp\phase5\out:/out -e ICEBERG_DB=phase5 phase3-job python -m phase5.extract_features --db phase5 --out /out/features.jsonl
+.\.venv\Scripts\python.exe -m phase5.run evaluate --features C:\temp\phase5\out\features.jsonl --labels C:\temp\phase5\labels --mlflow-dir C:\temp\phase5\mlruns --out C:\temp\phase5\out\evaluation.json --calibration-quantile 0.05
+.\.venv\Scripts\python.exe -m phase5.run mlflow-readback --mlflow-dir C:\temp\phase5\mlruns
+```
+
+Recorded fresh local capture (16 runs: 8 baseline, 2 each of `http_5xx`, `latency`, `timeout_retry`, `dependency_failure`; each run starts at a 10-second boundary with a 2-second export drain, then a 5-second final drain; 4 baseline train, 2 baseline calibration, 10 held-out test runs):
+
+| Model | Baseline FPR | http_5xx P/R/F1 | latency P/R/F1 | timeout_retry P/R/F1 | dependency_failure P/R/F1 | Median event-time delay proxy |
+|---|---|---|---|---|---|---|
+| Explainable baseline rule | 0.0 (0/2) | 1.0 / 1.0 / 1.0 | 1.0 / 1.0 / 1.0 | 1.0 / 1.0 / 1.0 | 1.0 / 1.0 / 1.0 | 8.03 / 8.34 / 8.48 / 8.37 s |
+| Isolation Forest (seed 42) | 1.0 (2/2) | 0.5 / 1.0 / 0.667 | 0.5 / 1.0 / 0.667 | 0.5 / 1.0 / 0.667 | 0.5 / 1.0 / 0.667 | 8.03 / 8.34 / 8.48 / 8.37 s |
+
+The fresh extraction produced 48 feature rows over 16 windows from 795 raw records (2,247 decoded records, no quarantine): 0 sparse rows, 0 rows without trace latency, 0 unmatched windows, and 0 ambiguous assignments. The earlier non-boundary-aligned capture (64 rows/23 windows; 22 sparse, 19 unmatched) was replaced for the reported evaluation; those diagnostics remain part of the code path and are reported, never silently counted as normal. Both models use the same held-out runs; baseline thresholds and the Isolation Forest per-window calibration quantile (0.05) are fitted on separate baseline calibration runs, never on test labels. The local MLflow file store recorded the feature file hash, split fingerprint, feature version, seed, calibration quantile, library versions, and per-scenario metrics; the readback returned the run and metrics.
+
+These results are a small synthetic evaluation, not production performance or causal evidence. Per-scenario denominators are two anomaly runs and two baseline test runs; FPR is coarse, precision/recall/F1 are N/A only when the relevant denominator is zero, and F1 is 0 when `2TP+FP+FN > 0` but `TP=0`. Baseline-only precision/recall are N/A because there are no positive baseline runs. `event-time delay proxy` is the first alert window end minus scenario start; it is an offline event-time proxy, not real alert latency. The evaluation is run-level (a scenario run alerts if any service-window crosses its threshold); labels are not per-service and are never model inputs. A window overlapping multiple runs is excluded as ambiguous; a run with no assigned rows is reported as missing coverage, not counted as TN, and an anomaly with no assigned rows is reported as unavailable rather than a model miss. Metric histograms are not used for latency quantiles; quantiles come from trace server spans, while retries/timeouts use only attributes/messages present in actual logs/traces. Phase 4 evidence remains the request-level log/trace reference; Phase 5 does not claim per-request attribution from aggregate features.
+
+Residual boundary risk: starting each run at a wall-clock 10-second boundary reduced but does not eliminate overlap risk from clock jitter, slow workload startup, or delayed export; a fresh isolated capture must be checked for `ambiguous_feature_rows`, `unmatched_feature_rows`, and runs without coverage before trusting the metrics. Do not reuse a mixed-window capture for baseline fit or calibration.
 
 ## Detection and incident investigation
 

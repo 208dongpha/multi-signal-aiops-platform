@@ -44,11 +44,11 @@ Kubernetes microservices + OpenTelemetry SDK
   → Grafana; optional grounded LLM summary
 ```
 
-Phase 2 (Kafka/Collector), Phase 3 (Flink/Iceberg/Polaris scoped) và Phase 4 (OpenSearch/Prometheus/Tempo/Grafana scoped) đã triển khai trong profile local tương ứng. Detection, incident API/timeline, alerting và LLM vẫn là kiến trúc đề xuất, chưa triển khai; Phase 5 trở đi chưa bắt đầu.
+Phase 2 (Kafka/Collector), Phase 3 (Flink/Iceberg/Polaris scoped) và Phase 4 (OpenSearch/Prometheus/Tempo/Grafana scoped) đã triển khai trong profile local tương ứng. Detection, incident API/timeline, alerting và LLM vẫn là kiến trúc đề xuất, chưa triển khai; Phase 5 đã triển khai scoped; Phase 6 trở đi chưa bắt đầu.
 
 Môi trường phát triển có thể bắt đầu bằng Docker Compose. Kubernetes là môi trường đích để thể hiện triển khai workload và vận hành; không bắt buộc mọi backend phải chạy trong Kubernetes nếu điều đó làm demo cá nhân quá nặng. Cần ghi rõ profile local và profile Kubernetes khác nhau ở đâu.
 
-Đề xuất lựa chọn stack tổng thể đang chờ Project Owner quyết định tại [`docs/decisions/0001-proposed-target-stack.md`](docs/decisions/0001-proposed-target-stack.md). Quyết định Kafka cho Phase 2 đã được chấp thuận có phạm vi; Phase 2, Phase 3 và Phase 4 đã triển khai scoped và đang chờ Architect review/Project Owner acceptance. Các lựa chọn còn lại trong ADR vẫn chưa phải quyết định cuối cùng; Phase 5 trở đi chưa bắt đầu.
+Đề xuất lựa chọn stack tổng thể đang chờ Project Owner quyết định tại [`docs/decisions/0001-proposed-target-stack.md`](docs/decisions/0001-proposed-target-stack.md). Quyết định Kafka cho Phase 2 đã được chấp thuận có phạm vi; Phase 2, Phase 3 và Phase 4 đã triển khai scoped và đang chờ Architect review/Project Owner acceptance. Các lựa chọn còn lại trong ADR vẫn chưa phải quyết định cuối cùng; Phase 5 đã triển khai scoped; Phase 6 trở đi chưa bắt đầu.
 
 ## 4. Các phase
 
@@ -160,15 +160,15 @@ Môi trường phát triển có thể bắt đầu bằng Docker Compose. Kuber
 **Mục tiêu:** Phát hiện bất thường đa tín hiệu và so sánh với baseline.
 
 **Thiết kế/công việc:**
-- Tạo features theo service/window: request rate, error rate, latency quantiles, error-template counts, failed spans, retries/timeouts.
-- Xây baseline rule/statistical có thể giải thích.
-- Huấn luyện/evaluate một mô hình unsupervised (ví dụ Isolation Forest) trên feature đã định nghĩa.
-- Ghi cấu hình, dữ liệu, metrics đánh giá và version bằng MLflow.
-- Chọn ngưỡng theo false-positive trade-off trên scenario có nhãn; tránh leakage từ nhãn vào feature.
+- Feature contract version `5.0.0` theo service/window 10 giây, lấy từ Iceberg `raw` của Phase 3 (decode OTLP bằng `phase3.contracts`), không chỉ fixture. Feature gồm request rate, error rate, trace latency p50/p95/p99, error-log/template counts, failed spans, retry/timeout khi tín hiệu thật có; mỗi row có provenance (offset/record count/window) và cờ sparse/missing.
+- Label lấy từ Phase 0 run manifest (evaluation-only); feature extractor và model input không chứa `run_id`, `scenario_id`, `trace_id`, `injected_service` hay nhãn.
+- Baseline rule giải thích được: error rate > calibration p99 (floor 0.05), latency p95 > 1.5x calibration p99 (floor 50 ms), hoặc failed span/retry/timeout > 0. Isolation Forest seed 42, `n_estimators=200`, threshold lấy **per-window calibration quantile 0.05** trên baseline calibration (không phải bảo đảm run-level FPR).
+- Split theo run độc lập: 4 baseline train, 2 baseline calibration, 10 held-out test (2 baseline + 2 mỗi scenario `http_5xx`, `latency`, `timeout_retry`, `dependency_failure`). Manifest duplicate/invalid interval bị từ chối; window overlap nhiều run bị loại là ambiguous; run không có row báo missing coverage, không tính TN; anomaly không có row báo unavailable, không tính miss.
+- MLflow local file store (`phase5/mlruns`, ignored): params, feature file hash, split fingerprint, versions, per-scenario metrics; readback bằng `python -m phase5.run mlflow-readback`.
 
-**Đầu ra:** Feature contract, baseline, model pipeline, experiment record và report so sánh.
+**Đầu ra:** `phase5/` (feature contract/extractor, labels, evaluation, entrypoint, requirements), `tests/test_phase5_*.py`, README và báo cáo Phase 5.
 
-**Nghiệm thu:** Có precision/recall/F1, false-positive rate và time-to-alert cho từng scenario; kết quả baseline và model được so sánh cùng tập dữ liệu/quy trình.
+**Nghiệm thu:** Fresh capture 16 run (8 baseline + 2 mỗi `http_5xx`, `latency`, `timeout_retry`, `dependency_failure`), mỗi run căn biên 10 giây, drain 2 giây; 48 feature row/16 window từ 795 raw/2.247 decoded; 0 sparse, 0 unmatched, 0 ambiguous. Baseline rule: FPR 0.0, P/R/F1 1.0 cho cả bốn scenario anomaly, event-time delay median 8.03/8.34/8.48/8.37 giây. Isolation Forest: FPR 1.0 (2/2 baseline test), P 0.5, R 1.0, F1 0.667 cho anomaly, cùng delay. Không có miss; kết quả chỉ là synthetic, denominator nhỏ, không phải production/causal claim.
 
 **Phụ thuộc:** Phase 0, 3 và 4.
 
@@ -227,7 +227,7 @@ Môi trường phát triển có thể bắt đầu bằng Docker Compose. Kuber
 
 | Khía cạnh | Thước đo / bằng chứng |
 |---|---|
-| Detection | Precision, recall, F1, false-positive rate, time-to-alert |
+| Detection | Precision, recall, F1, false-positive rate, event-time delay proxy (offline) |
 | Correlation | Incident grouping quality và service ranking top-k trên scenario có nhãn |
 | Streaming | Throughput, end-to-end latency, late/duplicate handling, recovery behavior |
 | Data quality | Tỷ lệ record hợp lệ, quarantine/DLQ counts, schema compatibility checks |
@@ -253,7 +253,7 @@ Không đặt trước số liệu thành tích. Xác định workload, môi tr�
 | Phase 2 — Event transport | Implementation complete; baseline Kafka smoke and local ingest measurement passed; Architect review and Project Owner acceptance pending |
 | Phase 3 — Flink and lakehouse | Scoped implementation complete; raw/curated/quarantine, per-signal watermark, restore/replay và bounded history đã chạy; exactly-once chưa kiểm chứng; Architect review và Project Owner acceptance pending |
 | Phase 4 — Signal backends | Scoped implementation complete; Phase 4 runtime, `http_5xx` evidence smoke, Grafana dashboard và historical Iceberg cross-check đã chạy; Architect review passed, Project Owner acceptance pending |
-| Phase 5 — Detection and MLOps | Chưa bắt đầu |
+| Phase 5 — Detection and MLOps | Scoped implementation complete; feature extraction từ Iceberg OTLP history, baseline vs Isolation Forest, MLflow local smoke đã chạy; Architect review passed, Project Owner acceptance pending |
 | Phase 6 — Correlation and incident API | Chưa bắt đầu |
 | Phase 7 — Dashboard and summaries | Chưa bắt đầu |
 | Phase 8 — Deployment and benchmark | Chưa bắt đầu |
