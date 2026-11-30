@@ -2,7 +2,7 @@
 
 An end-to-end observability and AIOps platform that ingests logs, metrics, and distributed traces from a microservices system, detects abnormal behavior in streaming data, correlates related signals, and helps engineers investigate incidents with traceable evidence.
 
-> **Project status:** Phase 2 Kafka transport is implemented for the scoped Collector-to-Kafka slice. Unit/config checks and local Kafka produce/read-back smoke have passed; Architect review and Project Owner acceptance are pending. Phase 3 runs the scoped Kafka → Flink/PyFlink → Iceberg slice in the local profile: raw, curated and quarantine tables are written and read back, and malformed records are quarantined. Each signal now has its own decode/dedup/window/late pipeline, so a silent signal topic no longer stalls the other signals' windows; a fully idle signal still needs a later same-topic event (or bounded completion) to close its own windows. Checkpoint restore and bounded replay are exercised in isolated namespaces, and late/duplicate fixtures are covered. Phase 4 adds an opt-in signal-backend profile (OpenSearch logs, Prometheus metrics, Tempo traces, Grafana evidence dashboard) with a real `http_5xx` smoke and a Phase 3 historical cross-check; Architect review passed and Project Owner acceptance is pending. Phase 5 adds a finite, reproducible feature/anomaly evaluation over actual Phase 3 OTLP history: a transparent baseline and a seeded Isolation Forest, evaluated on held-out runs with local MLflow tracking. Phase 6 and later are not implemented.
+> **Project status:** Phase 2 Kafka transport is implemented for the scoped Collector-to-Kafka slice. Unit/config checks and local Kafka produce/read-back smoke have passed; Architect review and Project Owner acceptance are pending. Phase 3 runs the scoped Kafka → Flink/PyFlink → Iceberg slice in the local profile: raw, curated and quarantine tables are written and read back, and malformed records are quarantined. Each signal now has its own decode/dedup/window/late pipeline, so a silent signal topic no longer stalls the other signals' windows; a fully idle signal still needs a later same-topic event (or bounded completion) to close its own windows. Checkpoint restore and bounded replay are exercised in isolated namespaces, and late/duplicate fixtures are covered. Phase 4 adds an opt-in signal-backend profile (OpenSearch logs, Prometheus metrics, Tempo traces, Grafana evidence dashboard) with a real `http_5xx` smoke and a Phase 3 historical cross-check; Architect review passed and Project Owner acceptance is pending. Phase 5 adds a finite, reproducible feature/anomaly evaluation over actual Phase 3 OTLP history: a transparent baseline and a seeded Isolation Forest, evaluated on held-out runs with local MLflow tracking. Phase 6 adds deterministic incident correlation, explainable service ranking, versioned snapshots, and a read-only FastAPI incident/timeline/evidence API over the Phase 5 per-window detections and declared topology. Phase 7 and later are not implemented.
 
 ## Why this project?
 
@@ -62,6 +62,7 @@ This is a target architecture; not every component is part of the local demo. Co
 | Trace storage | Grafana Tempo | Inspect distributed traces |
 | Detection experiments | Python and scikit-learn | Baselines and anomaly model comparison |
 | Experiment/model tracking | MLflow | Track experiments and model versions |
+| Incident API | FastAPI | Read-only incident, timeline, and evidence queries (Phase 6) |
 | Visualization | Grafana | Service health and incident investigation |
 | Runtime | Docker Compose initially; Kubernetes target | Reproducible local development and deployment |
 | Delivery | CI pipeline; Helm/GitOps as an extension | Automated checks and repeatable rollout |
@@ -112,7 +113,7 @@ docker @compose stop
 
 Retries use bounded backoff and an in-memory queue; prolonged outages or a full queue can result in dropped data, and retries can create duplicates. This single-broker local profile is not highly available. Consumers must be idempotent. Kafka receives the OTel signals, not the compatibility JSONL.
 
-A read-only MCP adapter is a future optional direction after Phase 6 incident/timeline/evidence queries exist. It is not implemented and must not expose mutations or operational actions.
+A read-only MCP adapter remains a future optional direction now that Phase 6 incident/timeline/evidence queries exist. It is not implemented and must not expose mutations or operational actions.
 
 ### Phase 3 streaming/lakehouse slice
 
@@ -192,15 +193,69 @@ These results are a small synthetic evaluation, not production performance or ca
 
 Residual boundary risk: starting each run at a wall-clock 10-second boundary reduced but does not eliminate overlap risk from clock jitter, slow workload startup, or delayed export; a fresh isolated capture must be checked for `ambiguous_feature_rows`, `unmatched_feature_rows`, and runs without coverage before trusting the metrics. Do not reuse a mixed-window capture for baseline fit or calibration.
 
+## Phase 6 incident correlation and read-only API
+
+The Phase 6 slice consumes the Phase 5 per-window detection artifact (schema `1.1.0`), groups detections with an explicit time-proximity policy and the declared `gateway → orders → inventory` topology, and writes an immutable versioned incident snapshot. The artifact carries explicit `scored_windows` coverage from Phase 5; a held-out run without a scored window is reported as missing coverage and is never counted as a true negative. Grouping and ranking never read run IDs, scenario labels, injected services, or trace IDs. The ranking reports component scores (onset, magnitude, persistence, declared-topology propagation) and an explanation; it is an investigation lead, not a causal claim. Incidents open at the first detection, update as related service/window detections arrive, and close only when the explicit observation boundary is at least `close_after_seconds` past the last detection. `--observation-end-ms` earlier than the artifact end is rejected rather than silently producing later detections. Duplicate detections are deduplicated by ID; conflicting duplicates are rejected; out-of-order input is sorted deterministically; the snapshot ID is a content hash.
+
+Install the Phase 6-only dependencies and use the Phase 5 detection output:
+
+```powershell
+uv pip install --python .venv\Scripts\python.exe -r phase6/requirements.txt
+
+.\.venv\Scripts\python.exe -m phase5.run evaluate `
+  --features C:\temp\phase6\out\features.jsonl --labels C:\temp\phase6\labels `
+  --mlflow-dir C:\temp\phase6\mlruns --out C:\temp\phase6\out\evaluation.json `
+  --detections-out C:\temp\phase6\out\detections.json `
+  --baseline-train 4 --baseline-calibration 2 --calibration-quantile 0.05
+
+.\.venv\Scripts\python.exe -m phase6.cli correlate `
+  --detections C:\temp\phase6\out\detections.json --topology phase6\topology.json `
+  --out C:\temp\phase6\out\snapshot.json --max-incident-span-seconds 15
+.\.venv\Scripts\python.exe -m phase6.cli validate --snapshot C:\temp\phase6\out\snapshot.json
+.\.venv\Scripts\python.exe -m phase6.cli evaluate `
+  --snapshot C:\temp\phase6\out\snapshot.json --labels C:\temp\phase6\labels --k 1,3
+.\.venv\Scripts\python.exe -m phase6.cli serve `
+  --snapshot C:\temp\phase6\out\snapshot.json --host 127.0.0.1 --port 8080
+```
+
+The API is GET-only and loopback-bound. Example investigation:
+
+```powershell
+curl http://127.0.0.1:8080/health
+curl "http://127.0.0.1:8080/incidents?limit=20"
+curl http://127.0.0.1:8080/incidents/<INCIDENT_ID>
+curl http://127.0.0.1:8080/incidents/<INCIDENT_ID>/timeline
+curl "http://127.0.0.1:8080/incidents/<INCIDENT_ID>/evidence?service=inventory&limit=5"
+curl "http://127.0.0.1:8080/incidents/<INCIDENT_ID>/evidence?service=inventory&live=true"
+```
+
+Stored evidence is a service/time scope with detector provenance. `live=true` reuses the Phase 4 query semantics: OpenSearch log hits supply actual trace IDs, Tempo supplies span detail, and Prometheus supplies aggregate serving metrics. Aggregate metrics are reported separately from request-level logs/traces; upstream failures are returned per source, and a live request without an evidence configuration returns `503`. Query parameters never accept an upstream URL or credential, and evidence windows/limits are bounded.
+
+Recorded fresh local capture (16 runs, 8 baseline + 2 each of the four anomaly scenarios; 48 feature rows/16 windows; 24 per-window detections; 48 scored service/window coverage entries):
+
+| Check | Result |
+|---|---|
+| Incidents with `--max-incident-span-seconds 15` | 8 incidents, 3 services each |
+| Scored-window coverage | 48/48 scored entries; 0 test runs without scored windows |
+| Anomaly denominators | 2/2 covered per scenario; 0 missing coverage, 0 missing incident, 0 run→incidents ambiguity, 0 reverse ambiguity |
+| Baseline false-incidence rate | 0.0 (0/2 covered baseline test runs); 0 missing coverage, 0 multiple-incident runs, 0 reverse-ambiguous runs |
+| Top-1 injected service, per anomaly scenario | 0/2 each (all three services breach the same detector thresholds; ranking is central-topology-led) |
+| Top-3 injected service, per anomaly scenario | 2/2 each; denominator 2 per scenario |
+| Evidence coverage | 8/8 incidents and 24/24 ranked services have stored evidence refs |
+| Live Phase 4 evidence | Incident `inc-998c5b5cd54b28c2`, inventory window: OpenSearch trace `a350b54ab70045a1c54ebf1795fa1002`, Tempo 6 spans across gateway/orders/inventory, Prometheus aggregate counters available |
+| Default policy (30 s proximity, 120 s max span) | Merges the contiguous synthetic runs into 2 incidents (1 closed, 1 open) to demonstrate merge/lifecycle behavior |
+
+The top-1 result is intentionally not tuned to ground truth. The fresh capture's detector output is identical across the three services (the synthetic failure propagates through the chain), so the declared-topology component makes the central `orders` service the first lead; `inventory` is present at rank 3. This is a ranking limitation, not a causal conclusion. The `--max-incident-span-seconds 15` policy is used for the independent-run evaluation so back-to-back synthetic runs do not merge; the default policy is shown separately. Denominators are covered anomaly runs per scenario and covered baseline test runs; runs with missing coverage, multiple incidents, or an incident shared across independent held-out runs are excluded from ranking denominators and reported separately. Scored-window coverage is time-window based; a held-out run is covered if it overlaps any assigned Phase 5 window. The fresh capture has 0 ambiguous/unmatched windows and independent runs spaced 20 seconds apart; a capture with overlapping runs must be revalidated. These are synthetic results, not production performance. The API is read-only, serves one snapshot at a time, and does not persist incidents or evidence.
+
 ## Detection and incident investigation
 
 The dashboard below is an illustrative mockup using synthetic values. It shows the intended investigation workflow; it is not a deployed dashboard or measured live telemetry.
 
 ![Illustrative AIOps dashboard with synthetic telemetry and linked incident evidence](docs/images/aiops-dashboard.svg)
 
-The feature pipeline can aggregate signals by service and time window, such as request rate, error rate, p50/p95/p99 latency, error-log counts, failed spans, retries, and timeouts. Detection will compare a transparent statistical or rule-based baseline with a suitable unsupervised model, such as Isolation Forest. More complex sequence models are optional and should only be added when data and evaluation justify them.
+The feature pipeline aggregates signals by service and time window, such as request rate, error rate, p50/p95/p99 latency, error-log counts, failed spans, retries, and timeouts. Phase 5 implements the transparent baseline and a seeded Isolation Forest; Phase 6 consumes the explainable baseline's per-window detections. More complex sequence models are optional and should only be added when data and evaluation justify them.
 
-An incident groups related anomalies by time and service dependency. A service ranking should explain its evidence—for example, anomaly start time, impact magnitude, affected dependencies, and supporting traces or logs. The ranking is an investigation aid, not an unverified claim of causal root-cause identification.
+An incident groups related anomalies by time and service dependency. Phase 6 ranks services with explicit onset, magnitude, persistence, and declared-topology components, and returns the component values and a text explanation. The ranking is an investigation aid, not an unverified claim of causal root-cause identification. Every incident carries service/time evidence references; live logs, metrics, and traces remain in the Phase 4 backends.
 
 An optional language model may summarize retrieved incident evidence and suggest investigation questions. It must not invent telemetry or replace deterministic detection. Summaries should link to the underlying evidence and disclose uncertainty.
 

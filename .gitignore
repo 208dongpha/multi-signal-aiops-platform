@@ -12,3 +12,6 @@ output/
 phase5/mlruns/
 phase5/out/
 phase5/.data/
+phase6/out/
+phase6/snapshots/
+phase6/.data/

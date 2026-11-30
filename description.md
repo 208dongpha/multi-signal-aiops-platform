@@ -44,11 +44,11 @@ Kubernetes microservices + OpenTelemetry SDK
   → Grafana; optional grounded LLM summary
 ```
 
-Phase 2 (Kafka/Collector), Phase 3 (Flink/Iceberg/Polaris scoped) và Phase 4 (OpenSearch/Prometheus/Tempo/Grafana scoped) đã triển khai trong profile local tương ứng. Detection, incident API/timeline, alerting và LLM vẫn là kiến trúc đề xuất, chưa triển khai; Phase 5 đã triển khai scoped; Phase 6 trở đi chưa bắt đầu.
+Phase 2 (Kafka/Collector), Phase 3 (Flink/Iceberg/Polaris scoped) và Phase 4 (OpenSearch/Prometheus/Tempo/Grafana scoped) đã triển khai trong profile local tương ứng. Alerting, LLM và MCP adapter vẫn là kiến trúc đề xuất, chưa triển khai; Phase 5 và Phase 6 đã triển khai scoped; Phase 7 trở đi chưa bắt đầu.
 
 Môi trường phát triển có thể bắt đầu bằng Docker Compose. Kubernetes là môi trường đích để thể hiện triển khai workload và vận hành; không bắt buộc mọi backend phải chạy trong Kubernetes nếu điều đó làm demo cá nhân quá nặng. Cần ghi rõ profile local và profile Kubernetes khác nhau ở đâu.
 
-Đề xuất lựa chọn stack tổng thể đang chờ Project Owner quyết định tại [`docs/decisions/0001-proposed-target-stack.md`](docs/decisions/0001-proposed-target-stack.md). Quyết định Kafka cho Phase 2 đã được chấp thuận có phạm vi; Phase 2, Phase 3 và Phase 4 đã triển khai scoped và đang chờ Architect review/Project Owner acceptance. Các lựa chọn còn lại trong ADR vẫn chưa phải quyết định cuối cùng; Phase 5 đã triển khai scoped; Phase 6 trở đi chưa bắt đầu.
+Đề xuất lựa chọn stack tổng thể đang chờ Project Owner quyết định tại [`docs/decisions/0001-proposed-target-stack.md`](docs/decisions/0001-proposed-target-stack.md). Quyết định Kafka cho Phase 2 đã được chấp thuận có phạm vi; Phase 2, Phase 3 và Phase 4 đã triển khai scoped và đang chờ Architect review/Project Owner acceptance. Các lựa chọn còn lại trong ADR vẫn chưa phải quyết định cuối cùng; Phase 5 và Phase 6 đã triển khai scoped; Phase 7 trở đi chưa bắt đầu.
 
 ## 4. Các phase
 
@@ -113,7 +113,7 @@ Môi trường phát triển có thể bắt đầu bằng Docker Compose. Kuber
 
 **Phụ thuộc:** Phase 1.
 
-**Trạng thái hiện tại:** Kafka/Collector config và hợp đồng topic đã được kiểm tra; baseline produce/read-back, malformed OTLP rejection và phép đo ingest local nhỏ đã chạy qua Docker. Implementation Phase 2 hoàn tất cho scoped slice; Architect review chưa passed và Project Owner acceptance đang pending. Phase 3 trở đi chưa bắt đầu.
+**Trạng thái hiện tại:** Kafka/Collector config và hợp đồng topic đã được kiểm tra; baseline produce/read-back, malformed OTLP rejection và phép đo ingest local nhỏ đã chạy qua Docker. Implementation Phase 2 hoàn tất cho scoped slice; Architect review chưa passed và Project Owner acceptance đang pending. Trạng thái Phase 3 trở đi được ghi riêng trong bảng cuối tài liệu.
 
 ### Phase 3 — Flink event-time processing and lakehouse
 
@@ -176,19 +176,23 @@ Môi trường phát triển có thể bắt đầu bằng Docker Compose. Kuber
 
 **Mục tiêu:** Gom anomalies liên quan thành incident có timeline và xếp hạng service phục vụ điều tra. Sau khi Incident API và evidence retrieval ổn định, có thể bổ sung tùy chọn một MCP adapter chỉ đọc để client MCP truy vấn incident, timeline và evidence.
 
-**Thiết kế/công việc:**
-- Định nghĩa cửa sổ gom incident và điều kiện mở/cập nhật/đóng incident.
-- Xây dependency graph từ topology đã biết hoặc cấu hình khai báo.
-- Tính service ranking bằng các yếu tố giải thích được: thời điểm bắt đầu, độ lớn, mức độ lan truyền và dependency relation.
-- Lưu evidence references và lý do đóng góp vào rank.
-- Tạo API/query contract cho incident timeline và evidence retrieval.
-- **Tùy chọn, chưa triển khai:** adapter MCP chỉ đọc, đặt sau Incident API/evidence retrieval; chỉ expose tool truy vấn incident, timeline và evidence. Không expose mutation, điều khiển vận hành, hay hành động thay đổi hệ thống; kết quả correlation/ranking vẫn là gợi ý điều tra, không phải kết luận nhân quả.
+**Thiết kế/công việc đã triển khai (scoped):**
+- Phase 5 baseline detector được mở rộng để xuất **per-window detection artifact** schema `1.1.0` (`phase5.run evaluate --detections-out`): mỗi detection có service, event-time window, score dạng max threshold ratio, reasons (metric/observed/threshold/operator/ratio), signal flags, sparse và provenance (record count/offset). Artifact có `coverage.scored_windows` tường minh cho các window được assign đúng một run; ambiguous/unmatched window không được tính là coverage. Artifact không chứa run ID, scenario label, injected service, ground truth hay trace ID.
+- Correlation deterministic: grouping theo explicit proximity (mặc định 30 giây), declared topology (`phase6/topology.json`, `gateway → orders → inventory`), max topology hops (mặc định 2) và max incident span (mặc định 120 giây). Detection trùng ID được dedupe; trùng window nhưng khác ID hoặc cùng ID khác nội dung bị từ chối; input out-of-order được sort ổn định. Artifact schema không hỗ trợ bị từ chối trước normalization. `--observation-end-ms` sớm hơn artifact end bị từ chối, không xuất detection muộn hơn boundary. Incident ID là hash của detection đầu tiên + window bắt đầu, nên ổn định khi detection mới join.
+- Lifecycle: incident mở tại detection đầu tiên, cập nhật khi detection liên quan đến; chỉ đóng khi observation boundary tường minh đã vượt `last_seen + close_after_seconds` (mặc định 30 giây). Không dùng wall-clock. Timeline có `incident_opened`, `detection`, `incident_updated`, `incident_closed` theo thứ tự deterministic.
+- Ranking: component scores `onset` (0.30), `magnitude` (0.35), `persistence` (0.15), `propagation` theo declared topology (0.20); explanation nêu first window, peak score, số window và quan hệ topology; uncertainty nêu rõ đây là investigation aid, không phải causal proof. Chỉ service có detection được rank; service vắng mặt không được coi là khỏe mạnh.
+- Evidence references: service/time scope + detection provenance. API route `evidence` trả stored refs; `live=true` tái sử dụng Phase 4 query semantics (OpenSearch log → actual trace ID, Tempo span detail, Prometheus aggregate counters). Aggregate metrics được tách khỏi request-level log/trace; upstream failure được báo theo từng source; không nhận upstream URL/credential từ query, window/limit bị chặn.
+- Read-only FastAPI (`phase6/api.py`): `GET /health`, `GET /incidents` (filter status/service, limit/offset), `GET /incidents/{id}`, `GET /incidents/{id}/timeline`, `GET /incidents/{id}/evidence` (stored hoặc live). API bind loopback, không có route mutation. Snapshot là file JSON versioned với `snapshot_id` là content hash; không thêm database.
+- Held-out evaluation (`phase6/cli evaluate`) dùng Phase 0 manifest chỉ để chấm top-k. Evaluation dùng `scored_windows` từ snapshot để loại run không có telemetry khỏi claimed negative; baseline run không có coverage bị loại và báo riêng; baseline run có nhiều incident vẫn tính false incidence và được báo `multiple_incident_runs`; anomaly run không có coverage là missing coverage (không phải miss); run→incidents ambiguity và incident→runs (reverse) ambiguity bị loại khỏi ranking denominator và báo riêng. Không dùng ground truth để group/rank.
+- Không triển khai MCP adapter, alerting, LLM, Kubernetes hay auto-remediation.
 
-**Đầu ra:** Correlation logic, incident schema/API, ranking explanation và timeline; tùy chọn MCP adapter read-only cho incident/timeline/evidence, không thuộc phạm vi hiện tại.
+**Đầu ra:** `phase6/` (correlation, topology, evaluation, evidence, API, CLI, requirements, topology fixture), `tests/test_phase5_detection_artifact.py`, `tests/test_phase6_*.py`, README và báo cáo Phase 6.
 
-**Nghiệm thu:** Với lỗi được cài đặt, incident chứa thời gian và bằng chứng phù hợp; top-k ranking được báo cáo theo nhãn ground truth; không khẳng định nhân quả vượt quá dữ liệu. Nếu MCP adapter tùy chọn được triển khai sau này, nó chỉ trả về incident/timeline/evidence đã có và không cung cấp thao tác thay đổi; phase hiện tại không bao gồm adapter này.
+**Nghiệm thu:** Với fresh synthetic capture 16 run (8 baseline + 2 mỗi `http_5xx`, `latency`, `timeout_retry`, `dependency_failure`), Phase 5 tạo 48 feature row/16 window, 24 per-window detection và 48 scored service/window coverage entry. Correlation với `--max-incident-span-seconds 15` tạo 8 incident, mỗi incident đủ 3 service. Evaluation: 2/2 covered mỗi anomaly scenario, 0 missing coverage, 0 missing incident, 0 run→incidents ambiguity, 0 reverse ambiguity; baseline false-incidence 0/2 với 0 missing coverage, 0 multiple-incident run, 0 reverse ambiguity. Top-1 injected service 0/2 mỗi anomaly scenario (do cả ba service breach cùng threshold; ranking nghiêng về service trung tâm theo topology), top-3 2/2 mỗi scenario. Evidence coverage 8/8 incident và 24/24 ranked service. Live evidence cho một incident lấy được trace ID thật từ OpenSearch và 6 span từ Tempo. Default policy (30 giây proximity, 120 giây span) merge các run liền kề thành 2 incident (1 closed, 1 open) để thể hiện merge/lifecycle. Đây là kết quả synthetic, denominator nhỏ, không phải production/causal claim.
 
 **Phụ thuộc:** Phase 5 và backend evidence ở Phase 4.
+
+**Trạng thái hiện tại:** Implementation scoped complete; unit/API/evidence/correlation/evaluation-validity tests và fresh end-to-end synthetic evidence đã chạy. Evaluation dùng explicit scored-window coverage, loại missing/reverse-ambiguous coverage khỏi claimed negative/ranking denominator, và từ chối observation boundary sớm hơn artifact end. Architect review đã pass; Project Owner acceptance đang pending. Giới hạn: top-1 chưa tách được injected service khi mọi service có cùng detector score; ranking chỉ dùng declared topology, không suy luận causal; live evidence phụ thuộc Phase 4 đang chạy; API chỉ phục vụ một snapshot file tại một thời điểm.
 
 ### Phase 7 — Grafana, alerting, and optional grounded summary
 
@@ -254,7 +258,7 @@ Không đặt trước số liệu thành tích. Xác định workload, môi tr�
 | Phase 3 — Flink and lakehouse | Scoped implementation complete; raw/curated/quarantine, per-signal watermark, restore/replay và bounded history đã chạy; exactly-once chưa kiểm chứng; Architect review và Project Owner acceptance pending |
 | Phase 4 — Signal backends | Scoped implementation complete; Phase 4 runtime, `http_5xx` evidence smoke, Grafana dashboard và historical Iceberg cross-check đã chạy; Architect review passed, Project Owner acceptance pending |
 | Phase 5 — Detection and MLOps | Scoped implementation complete; feature extraction từ Iceberg OTLP history, baseline vs Isolation Forest, MLflow local smoke đã chạy; Architect review passed, Project Owner acceptance pending |
-| Phase 6 — Correlation and incident API | Chưa bắt đầu |
+| Phase 6 — Correlation and incident API | Scoped implementation complete; per-window detections, deterministic incidents/ranking, read-only API và fresh end-to-end evidence đã chạy; Architect review passed, Project Owner acceptance pending |
 | Phase 7 — Dashboard and summaries | Chưa bắt đầu |
 | Phase 8 — Deployment and benchmark | Chưa bắt đầu |
 

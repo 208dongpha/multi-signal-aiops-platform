@@ -257,6 +257,15 @@ class Phase5EvaluationTests(unittest.TestCase):
             second["models"]["isolation_forest"]["scenarios"],
         )
 
+    def test_evaluation_carries_assigned_scored_window_coverage(self):
+        runs, rows = _fixture()
+        split = split_runs(runs, 4, 2)
+        summary = evaluate(rows, runs, split, seed=42, calibration_quantile=0.05)
+        scored = summary["coverage"]["scored_windows"]
+        self.assertEqual(len(scored), len(rows))
+        self.assertTrue(all("service_name" in item for item in scored))
+        self.assertTrue(all("window_start_ms" in item for item in scored))
+
 
 if __name__ == "__main__":
     unittest.main()

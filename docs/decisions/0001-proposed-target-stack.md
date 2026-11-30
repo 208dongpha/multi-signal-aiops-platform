@@ -2,7 +2,7 @@
 
 ## Status
 
-**Partially decided — Phase 2 Kafka transport and scoped Phase 3 implementation candidate.** The Phase 2 Kafka choice is accepted and implemented. The Project Owner authorized a Phase 3 implementation using the scoped Flink/PyFlink + Iceberg/Polaris candidate; a scoped local Phase 3 run writes and reads back raw/curated/quarantine Iceberg tables, restores from a checkpoint and replays bounded history in isolated namespaces, but source idleness is unsupported and exactly-once is unverified, so this is not an approved final stack. The remaining proposals and all later phases stay pending.
+**Partially decided — Phase 2 Kafka transport and scoped Phase 3–6 implementation candidates.** The Phase 2 Kafka choice is accepted and implemented. The Project Owner authorized a Phase 3 implementation using the scoped Flink/PyFlink + Iceberg/Polaris candidate; a scoped local Phase 3 run writes and reads back raw/curated/quarantine Iceberg tables, restores from a checkpoint and replays bounded history in isolated namespaces, but source idleness is unsupported and exactly-once is unverified, so this is not an approved final stack. Phase 4–6 are scoped implementation candidates: Phase 4 signal backends, Phase 5 feature/anomaly evaluation, and Phase 6 deterministic correlation plus a read-only FastAPI incident/evidence API have local runtime evidence. The remaining proposals and all later phases stay pending.
 
 ## Date
 
@@ -33,7 +33,7 @@ The table records the proposed architecture baseline. Only the Apache Kafka row 
 | Logs and incident documents | **OpenSearch** | Phase 4 implementation candidate; scoped local runtime verified for log ingestion/search. Search raw log evidence and store/query derived incident documents; do not add a second log-search engine. |
 | Metrics | **Prometheus** | Phase 4 implementation candidate; scoped local runtime verified with bounded labels and cumulative histograms. Use a single-node Prometheus server for the demo and PromQL. Keep labels bounded; use Iceberg for longer-term historical/replay data rather than treating Prometheus as the lakehouse. |
 | Traces | **Grafana Tempo**, monolithic mode for local development | Phase 4 implementation candidate; scoped local runtime verified for OTLP receive and trace-by-ID. Receive/query OTLP traces without adding a separate trace store. Local filesystem storage is used; MinIO-backed blocks are a later option. |
-| API | **FastAPI** for the incident/evidence REST API | Proposed, not implemented. Fits the Python service stack and provides an OpenAPI-described interface. API implementation remains in its authorized phase. A read-only MCP adapter over incident/timeline/evidence queries is recorded as a future optional direction after the API and evidence retrieval exist; it is not implemented and is not part of Phase 2, and it must not expose mutation or operational actions. Recording this direction does not approve any other ADR component or authorize an MCP server implementation. |
+| API | **FastAPI** for the incident/evidence REST API | Phase 6 implementation candidate; scoped local runtime verified for deterministic incident snapshots, timelines, service-ranking explanations, and read-only evidence queries. Fits the Python service stack and provides an OpenAPI-described interface. The API is GET-only and loopback-bound; a read-only MCP adapter over incident/timeline/evidence queries remains a future optional direction and is not implemented. |
 | Detection and evaluation | Python + **scikit-learn**, starting with transparent statistical/rule baselines | Phase 5 implementation candidate; scoped local runtime verified for a transparent baseline and a seeded Isolation Forest on held-out runs. Establish a reproducible baseline before evaluating Isolation Forest or other models; labels are for evaluation, not model input leakage. |
 | Experiment tracking | **MLflow**, introduced only with the model-evaluation phase | Phase 5 implementation candidate; local file-store tracking and readback verified. Start with local tracking; add a shared tracking server/storage only if team collaboration requires it. |
 | Dashboards | **Grafana** | Phase 4 implementation candidate; provisioned Prometheus/Tempo/OpenSearch datasources and a minimal per-signal evidence dashboard. Alerts/incident dashboards remain later phases. |
@@ -65,16 +65,25 @@ Kafka topics
             └─ Grafana minimal evidence dashboard (Phase 4)
 ```
 
+Implemented in the scoped Phase 5/Phase 6 path:
+
+```text
+Phase 3 Iceberg raw OTLP history
+  → Phase 5 feature contract + baseline detector (per-window detections)
+  → Phase 6 deterministic correlation + declared topology + service ranking
+      → versioned incident snapshot (JSON)
+          → read-only FastAPI incident/timeline/evidence API (loopback)
+              → optional read-only MCP adapter (future, not implemented)
+```
+
 Proposed for later phases (not implemented):
 
 ```text
-Evidence backends
-  → FastAPI incident/evidence API (Phase 6)
-      ├─ read-only MCP adapter over incident/timeline/evidence queries (future optional direction)
-      └─ Grafana alerting/incident dashboards (Phase 7)
+Incident snapshot / API
+  └─ Grafana alerting and incident dashboards (Phase 7)
 ```
 
-Phase 2 defined and tested the topic names, OTLP serialization, version suffix, partition keys, retention, malformed-request handling, retries, and backpressure configuration. Phase 3 implements the Flink/lake path; Phase 4 implements the serving backends and a minimal evidence dashboard. Incident records, alerting, and the FastAPI/MCP layer remain future work. The Collector fan-out has independent exporter queues; OpenSearch logs queued during a backend/DNS outage can be dropped, so Kafka/Iceberg remain the recovery source.
+Phase 2 defined and tested the topic names, OTLP serialization, version suffix, partition keys, retention, malformed-request handling, retries, and backpressure configuration. Phase 3 implements the Flink/lake path; Phase 4 implements the serving backends and a minimal evidence dashboard; Phase 5 implements the feature/anomaly evaluation; Phase 6 implements deterministic incidents, ranking, versioned snapshots, and a read-only FastAPI API. Alerting, MCP, LLM summaries and later phases remain future work. The Collector fan-out has independent exporter queues; OpenSearch logs queued during a backend/DNS outage can be dropped, so Kafka/Iceberg remain the recovery source.
 
 Local profiles are brought up by phase from the root `compose.yaml` (`name: aiops`): a bare `docker compose up` starts nothing; the `streaming` profile adds Kafka and Collector; the Phase 3 `phase3` profile adds Flink/MinIO/Polaris and runs the scoped slice locally; the Phase 4 `phase4` profile adds OpenSearch/Prometheus/Tempo/Grafana while keeping Kafka; the Phase 0–1 demo keeps its direct collector command. Kubernetes is a later deployment target, not a prerequisite for local development.
 

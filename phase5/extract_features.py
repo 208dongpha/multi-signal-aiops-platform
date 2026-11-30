@@ -54,7 +54,25 @@ def main() -> int:
     parser.add_argument("--db", default=os.getenv("ICEBERG_DB", "phase5"))
     parser.add_argument("--out", required=True)
     parser.add_argument("--window-seconds", type=int, default=DEFAULT_WINDOW_SECONDS)
+    parser.add_argument(
+        "--since-ms",
+        type=int,
+        default=None,
+        help="Only keep decoded records at or after this event-time boundary.",
+    )
+    parser.add_argument(
+        "--until-ms",
+        type=int,
+        default=None,
+        help="Only keep decoded records before this event-time boundary.",
+    )
     args = parser.parse_args()
+    if (
+        args.since_ms is not None
+        and args.until_ms is not None
+        and args.until_ms <= args.since_ms
+    ):
+        parser.error("--until-ms must be after --since-ms")
 
     t_env = TableEnvironment.create(EnvironmentSettings.in_batch_mode())
     t_env.get_config().set("classloader.check-leaked-classloader", "false")
@@ -82,6 +100,11 @@ def main() -> int:
         outcome = decode_message(envelope)
         quarantined += len(outcome.quarantine)
         for record in outcome.records:
+            event_ms = int(record.event_time_ns) // 1_000_000
+            if args.since_ms is not None and event_ms < args.since_ms:
+                continue
+            if args.until_ms is not None and event_ms >= args.until_ms:
+                continue
             records.append(
                 {
                     "service_name": record.service_name,
@@ -113,6 +136,8 @@ def main() -> int:
         "services": sorted({row["service_name"] for row in features}),
         "windows": len({row["window_start_ms"] for row in features}),
         "sparse_rows": sum(1 for row in features if row["sparse"]),
+        "since_ms": args.since_ms,
+        "until_ms": args.until_ms,
         "missing_latency_rows": sum(
             1 for row in features if row["latency_p95_ms"] is None
         ),

@@ -13,7 +13,7 @@ from pathlib import Path
 os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
 os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
 
-from phase5.evaluation import evaluate  # noqa: E402
+from phase5.evaluation import build_detection_artifact, evaluate  # noqa: E402
 from phase5.features import FEATURE_VERSION, load_feature_rows  # noqa: E402
 from phase5.labels import load_runs, split_runs  # noqa: E402
 
@@ -87,12 +87,25 @@ def evaluate_command(args: argparse.Namespace) -> int:
     runs = load_runs(args.labels)
     split = split_runs(runs, args.baseline_train, args.baseline_calibration)
     summary = evaluate(rows, runs, split, seed=args.seed, calibration_quantile=args.calibration_quantile)
+    detection_artifact = build_detection_artifact(
+        rows,
+        summary["models"]["baseline_rule"]["params"],
+        scored_windows=summary["coverage"]["scored_windows"],
+    )
+    detection_artifact["feature_file_sha256"] = _sha256(args.features)
+    summary["per_window_detections"] = detection_artifact
     run_id = _log_mlflow(summary, args.mlflow_dir, args.features, args.source_db)
     summary["mlflow_run_id"] = run_id
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(
             json.dumps(summary, indent=2, sort_keys=True, default=str) + "\n",
+            encoding="utf-8",
+        )
+    if args.detections_out:
+        Path(args.detections_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.detections_out).write_text(
+            json.dumps(detection_artifact, indent=2, sort_keys=True, default=str) + "\n",
             encoding="utf-8",
         )
     _print_summary(summary)
@@ -130,6 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     evaluate_parser.add_argument("--mlflow-dir", default="phase5/mlruns")
     evaluate_parser.add_argument("--source-db", default="phase5")
     evaluate_parser.add_argument("--out", default="")
+    evaluate_parser.add_argument("--detections-out", default="")
     evaluate_parser.add_argument("--seed", type=int, default=42)
     evaluate_parser.add_argument("--calibration-quantile", type=float, default=0.05)
     evaluate_parser.add_argument("--baseline-train", type=int, default=4)
