@@ -1,0 +1,142 @@
+include:
+  - ../phase3/compose.yaml
+
+# Phase 4 serving/evidence profile.
+#
+#   docker compose --profile phase4 up -d --build
+#
+# Kafka and the Collector fan-out keep the Phase 3 lake path intact; Flink,
+# MinIO and Polaris stay in the phase3 profile and are not started here.
+services:
+  kafka:
+    profiles: [streaming, phase3, phase4]
+
+  kafka-init:
+    profiles: [phase3, phase4]
+
+  # The Kafka-only Collector from the streaming/phase3 profiles must not bind
+  # 4318 here; phase4 uses its own fan-out Collector.
+  otel-collector:
+    profiles: [streaming, phase3]
+
+  otel-collector-phase4:
+    image: otel/opentelemetry-collector-contrib:0.143.0
+    profiles: [phase4]
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      opensearch-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./collector/otel-collector-phase4.yaml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      - "127.0.0.1:4318:4318"
+
+  opensearch:
+    image: opensearchproject/opensearch:2.19.1
+    profiles: [phase4]
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+      bootstrap.memory_lock: "true"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - phase4-opensearch-data:/usr/share/opensearch/data
+    ports:
+      - "127.0.0.1:9200:9200"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null",
+        ]
+      interval: 5s
+      timeout: 10s
+      retries: 40
+
+  opensearch-init:
+    image: opensearchproject/opensearch:2.19.1
+    profiles: [phase4]
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        for _ in $$(seq 1 30); do
+          if curl -fsS http://opensearch:9200 >/dev/null; then break; fi
+          sleep 2
+        done
+        curl -fsS -XPUT http://opensearch:9200/_index_template/aiops-logs \
+          -H 'Content-Type: application/json' \
+          --data-binary @/phase4/opensearch/index-template.json
+    volumes:
+      - ./opensearch/index-template.json:/phase4/opensearch/index-template.json:ro
+    restart: "no"
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [phase4]
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=6h"
+      - "--web.enable-lifecycle"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - phase4-prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+
+  tempo:
+    image: grafana/tempo:2.7.2
+    profiles: [phase4]
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./tempo/tempo.yaml:/etc/tempo.yaml:ro
+      - phase4-tempo-data:/var/tempo
+    ports:
+      - "127.0.0.1:3200:3200"
+
+  grafana:
+    image: grafana/grafana:11.6.1
+    profiles: [phase4]
+    depends_on:
+      prometheus:
+        condition: service_started
+      tempo:
+        condition: service_started
+      opensearch:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-aiopslocalonly}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/phase4-evidence.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - phase4-grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+
+volumes:
+  phase4-opensearch-data:
+  phase4-prometheus-data:
+  phase4-tempo-data:
+  phase4-grafana-data:

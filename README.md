@@ -2,7 +2,7 @@
 
 An end-to-end observability and AIOps platform that ingests logs, metrics, and distributed traces from a microservices system, detects abnormal behavior in streaming data, correlates related signals, and helps engineers investigate incidents with traceable evidence.
 
-> **Project status:** Phase 2 Kafka transport is implemented for the scoped Collector-to-Kafka slice. Unit/config checks and local Kafka produce/read-back smoke have passed; Architect review and Project Owner acceptance are pending. Phase 3 runs the scoped Kafka → Flink/PyFlink → Iceberg slice in the local profile: raw, curated and quarantine tables are written and read back, and malformed records are quarantined. Each signal now has its own decode/dedup/window/late pipeline, so a silent signal topic no longer stalls the other signals' windows; a fully idle signal still needs a later same-topic event (or bounded completion) to close its own windows. Checkpoint restore and bounded replay are exercised in isolated namespaces, and late/duplicate fixtures are covered. See [`docs/PHASE_3_REPORT.md`](docs/PHASE_3_REPORT.md). Phase 4 and later are not implemented.
+> **Project status:** Phase 2 Kafka transport is implemented for the scoped Collector-to-Kafka slice. Unit/config checks and local Kafka produce/read-back smoke have passed; Architect review and Project Owner acceptance are pending. Phase 3 runs the scoped Kafka → Flink/PyFlink → Iceberg slice in the local profile: raw, curated and quarantine tables are written and read back, and malformed records are quarantined. Each signal now has its own decode/dedup/window/late pipeline, so a silent signal topic no longer stalls the other signals' windows; a fully idle signal still needs a later same-topic event (or bounded completion) to close its own windows. Checkpoint restore and bounded replay are exercised in isolated namespaces, and late/duplicate fixtures are covered. See [`docs/PHASE_3_REPORT.md`](docs/PHASE_3_REPORT.md). Phase 4 adds an opt-in signal-backend profile (OpenSearch logs, Prometheus metrics, Tempo traces, Grafana evidence dashboard) with a real `http_5xx` smoke and a Phase 3 historical cross-check; Architect review passed and Project Owner acceptance is pending. Phase 5 and later are not implemented.
 
 ## Why this project?
 
@@ -132,6 +132,32 @@ docker compose --profile phase3 down
 Docker Desktop groups containers by Compose project. `aiops` is the canonical group. The groups `aiops-phase3`, `aiops-p3-kafka`, `aiops-p3-probe`, and similar are previous isolated test runs; their containers and volumes are kept as-is and must not be removed without Project Owner confirmation. Use `down` (without `-v`) to stop a profile and keep its data; do not run `down -v` unless data removal is explicitly approved. Before switching to another mode that publishes the same host ports (9092, 4318, 9000, 8181), stop the current profile first.
 
 The tables are `polaris.phase3.raw`, `polaris.phase3.quarantine`, and `polaris.phase3.curated`. Restore/replay isolation uses `ICEBERG_DB`, `CHECKPOINT_DIR`, and `KAFKA_GROUP_ID`. Watermark, replay, and MinIO packaging details are recorded in [`docs/PHASE_3_REPORT.md`](docs/PHASE_3_REPORT.md).
+
+### Phase 4 signal backends and evidence
+
+The opt-in `phase4` profile adds OpenSearch 2.19.1 for logs, Prometheus 3.5.0 for metrics, Grafana Tempo 2.7.2 for traces, and Grafana 11.6.1 for a minimal evidence dashboard. It reuses Kafka and the OpenTelemetry Collector Contrib 0.143.0 fan-out; Flink/MinIO/Polaris are **not** started in this profile, and Kafka still receives the OTLP topics so the Phase 3 lake path remains available.
+
+```powershell
+docker compose --profile phase4 up -d --build
+.\.venv\Scripts\python.exe -m phase4.evidence smoke --scenario http_5xx --timeout 60
+.\.venv\Scripts\python.exe -m phase4.evidence query --service gateway --scenario http_5xx
+docker compose --profile phase4 stop
+```
+
+The smoke runs the synthetic `http_5xx` scenario, finds the OpenSearch log and its trace ID, checks Prometheus metrics for the service/scenario/time range, and verifies Tempo returns the same trace with gateway/orders/inventory spans. The Grafana dashboard `phase4-evidence` (datasources `prometheus`, `tempo`, `opensearch-logs`) is provisioned automatically; open `http://127.0.0.1:3000` (anonymous Viewer; local admin credentials default to `admin` / `aiopslocalonly`).
+
+Historical Iceberg verification runs sequentially with Phase 3: Phase 4 keeps the Kafka topics, then `--profile phase3` with a bounded job writes an isolated `ICEBERG_DB`, and `phase4/history_check.py` decodes raw bytes to reproduce the curated window counts:
+
+```powershell
+docker compose --profile phase4 stop
+docker compose --profile phase3 up -d kafka minio polaris kafka-init phase3-bootstrap
+docker compose --profile phase3 run --rm --no-deps -e BOUNDED=1 -e KAFKA_GROUP_ID=phase4hist -e ICEBERG_DB=phase4hist -e CHECKPOINT_DIR=file:///checkpoints/phase4hist phase3-job
+docker compose --profile phase3 run --rm --no-deps -e ICEBERG_DB=phase4hist phase3-job python /job/phase4/history_check.py --db phase4hist --service gateway
+```
+
+Recorded results: the `http_5xx` smoke takes the actual trace ID and scenario start/end from `run_scenario`, requires the OpenSearch log to match that trace and time window, requires Tempo's returned span IDs to match, and rejects metrics whose OTLP sample timestamp is outside the scenario observation window. Two consecutive runs (traces `e4e8a403...` and `5b1bd8d1...`) passed all checks: 3 requests/3 errors, 6 spans across gateway/orders/inventory. The historical check matched 16/16, 17/17, and 17/17 windows for gateway/orders/inventory from 244 raw rows. These are aggregate serving metrics, not per-request attribution.
+
+The profile binds only loopback (`4318`, `9200`, `9090`, `3200`, `3000`) and uses local-only credentials. OpenSearch uses `flat_object` for `resource`/`attributes`; Prometheus labels are bounded (`service_name`, `scenario_id`, `http_response_status_code`, `http_request_method`, `job`, `instance`, `exported_job`, `otel_scope_name`) with no trace/run/service-instance IDs. Limitations: OpenSearch drops logs queued during a backend outage (Kafka raw remains for replay), Tempo TraceQL search is not available in this monolithic/local setup (trace-by-ID works), and Prometheus is a bounded-retention serving store. Run Phase 4 and Phase 3 sequentially on small machines. Details and exact evidence are in [`docs/PHASE_4_REPORT.md`](docs/PHASE_4_REPORT.md) and [`docs/PHASE_4_RUNBOOK.md`](docs/PHASE_4_RUNBOOK.md).
 
 ## Detection and incident investigation
 

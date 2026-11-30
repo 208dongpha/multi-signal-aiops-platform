@@ -44,11 +44,11 @@ Kubernetes microservices + OpenTelemetry SDK
   → Grafana; optional grounded LLM summary
 ```
 
-Chỉ broker Kafka và đường Collector→Kafka thuộc Phase 2 đã triển khai. Các thành phần còn lại trong sơ đồ trên (Flink, lakehouse, signal stores, detection, incident API, Grafana) vẫn là kiến trúc đề xuất và chưa triển khai; Phase 3 trở đi chưa bắt đầu.
+Phase 2 (Kafka/Collector), Phase 3 (Flink/Iceberg/Polaris scoped) và Phase 4 (OpenSearch/Prometheus/Tempo/Grafana scoped) đã triển khai trong profile local tương ứng. Detection, incident API/timeline, alerting và LLM vẫn là kiến trúc đề xuất, chưa triển khai; Phase 5 trở đi chưa bắt đầu.
 
 Môi trường phát triển có thể bắt đầu bằng Docker Compose. Kubernetes là môi trường đích để thể hiện triển khai workload và vận hành; không bắt buộc mọi backend phải chạy trong Kubernetes nếu điều đó làm demo cá nhân quá nặng. Cần ghi rõ profile local và profile Kubernetes khác nhau ở đâu.
 
-Đề xuất lựa chọn stack tổng thể đang chờ Project Owner quyết định tại [`docs/decisions/0001-proposed-target-stack.md`](docs/decisions/0001-proposed-target-stack.md). Quyết định Kafka cho Phase 2 đã được chấp thuận có phạm vi và Phase 2 đã triển khai xong phần broker/Collector/topic contract, đang chờ Architect review và Project Owner acceptance. Các lựa chọn còn lại trong ADR vẫn chưa phải quyết định cuối cùng, và Phase 3 trở đi chưa bắt đầu.
+Đề xuất lựa chọn stack tổng thể đang chờ Project Owner quyết định tại [`docs/decisions/0001-proposed-target-stack.md`](docs/decisions/0001-proposed-target-stack.md). Quyết định Kafka cho Phase 2 đã được chấp thuận có phạm vi; Phase 2, Phase 3 và Phase 4 đã triển khai scoped và đang chờ Architect review/Project Owner acceptance. Các lựa chọn còn lại trong ADR vẫn chưa phải quyết định cuối cùng; Phase 5 trở đi chưa bắt đầu.
 
 ## 4. Các phase
 
@@ -140,16 +140,20 @@ Môi trường phát triển có thể bắt đầu bằng Docker Compose. Kuber
 **Mục tiêu:** Cho phép truy vấn log, metric, trace và lịch sử đã chuẩn hóa.
 
 **Thiết kế/công việc:**
-- Cấu hình OpenSearch cho logs/events, Prometheus-compatible store cho metrics và Tempo cho traces.
-- Thiết lập mapping/labels và liên kết giữa service, time range, trace ID.
-- Tạo truy vấn hoặc API helper để lấy bằng chứng theo incident candidate.
-- Cân nhắc cardinality, retention và dung lượng trong môi trường demo.
+- Profile `phase4` trên root `compose.yaml` (`name: aiops`) bật Kafka, Collector fan-out, OpenSearch `2.19.1`, Prometheus `3.5.0`, Tempo `2.7.2`, Grafana `11.6.1`; không bật Flink/MinIO/Polaris, không thêm broker/store.
+- Collector Contrib `0.143.0` fan-out giữ Kafka topics Phase 2/3, đồng thời gửi log sang OpenSearch (SS4O), metrics sang Prometheus exporter để scrape, traces sang Tempo OTLP; queue/retry riêng từng exporter.
+- OpenSearch index template `aiops-logs` dùng `flat_object` cho `resource`/`attributes`, keyword cho `traceId`/`spanId`, date cho `@timestamp`; log mang trace ID để nối sang Tempo.
+- Prometheus label bounded (`service_name`, `scenario_id`, `http_response_status_code`, `http_request_method`, `job`, `instance`, `exported_job`, `otel_scope_name`); bỏ `service.instance.id`; histogram bucket cumulative được kiểm tra.
+- Grafana datasource `prometheus`, `tempo`, `opensearch-logs`; dashboard tối giản `phase4-evidence` cho metric/log/trace, không phải alert/incident dashboard Phase 7.
+- Helper `phase4/evidence.py` query/smoke bounded; `phase4/history_check.py` decode Iceberg raw để tái lập curated aggregate.
 
-**Đầu ra:** Backend configs, provisioning, truy vấn mẫu và dashboard kiểm tra từng signal.
+**Đầu ra:** `phase4/` (Compose, collector, OpenSearch template, Prometheus, Tempo, Grafana provisioning/dashboard, evidence/history helper), `tests/test_phase4_config.py`, runbook và báo cáo Phase 4.
 
-**Nghiệm thu:** Một request có thể được điều tra xuyên từ metric/log sang trace trong khoảng thời gian tương ứng; truy vấn lịch sử Iceberg có thể tái lập kết quả tổng hợp.
+**Nghiệm thu:** Một request synthetic `http_5xx` được điều tra xuyên metric → log → trace trong cùng khoảng thời gian; log OpenSearch mang trace ID; Tempo trả cùng trace với span gateway/orders/inventory; Prometheus histogram cumulative và label bounded; lịch sử Iceberg raw tái lập curated aggregate. Đã chạy thực tế; kết quả chi tiết trong `docs/PHASE_4_REPORT.md`.
 
-**Phụ thuộc:** Phase 1–3. Có thể phát triển backend song song về mặt kế hoạch, nhưng việc tích hợp được nghiệm thu sau khi các hợp đồng telemetry ổn định.
+**Phụ thuộc:** Phase 1–3.
+
+**Trạng thái hiện tại:** Implementation scoped complete; runtime Phase 4 và historical cross-check đã chạy; Architect review đã pass, Project Owner acceptance pending. Giới hạn: OpenSearch drop log khi backend outage (Kafka raw còn để replay), Tempo TraceQL search không khả dụng trong monolithic/local, Prometheus chỉ serving retention ngắn; chạy Phase 4 và Phase 3 tuần tự trên máy nhỏ.
 
 ### Phase 5 — Feature pipeline and anomaly detection
 
@@ -247,8 +251,8 @@ Không đặt trước số liệu thành tích. Xác định workload, môi tr�
 | Phase 0 — Foundation and failure workload | Implementation complete; Architect review passed after fixes; Project Owner acceptance pending |
 | Phase 1 — Telemetry and collection | Implementation complete; Architect review passed after documenting private OTLP Logs exporter compatibility risk; Project Owner acceptance pending |
 | Phase 2 — Event transport | Implementation complete; baseline Kafka smoke and local ingest measurement passed; Architect review and Project Owner acceptance pending |
-| Phase 3 — Flink and lakehouse | Implementation partial; contracts/Compose checks pass; runtime end-to-end BLOCKED (PyFlink worker/OOM); checkpoint restore NOT VERIFIED; Architect review and Project Owner acceptance pending |
-| Phase 4 — Signal backends | Chưa bắt đầu |
+| Phase 3 — Flink and lakehouse | Scoped implementation complete; raw/curated/quarantine, per-signal watermark, restore/replay và bounded history đã chạy; exactly-once chưa kiểm chứng; Architect review và Project Owner acceptance pending |
+| Phase 4 — Signal backends | Scoped implementation complete; Phase 4 runtime, `http_5xx` evidence smoke, Grafana dashboard và historical Iceberg cross-check đã chạy; Architect review passed, Project Owner acceptance pending |
 | Phase 5 — Detection and MLOps | Chưa bắt đầu |
 | Phase 6 — Correlation and incident API | Chưa bắt đầu |
 | Phase 7 — Dashboard and summaries | Chưa bắt đầu |

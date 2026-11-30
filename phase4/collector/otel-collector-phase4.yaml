@@ -1,0 +1,117 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 256
+    spike_limit_mib: 64
+  resource:
+    attributes:
+      - key: deployment.environment.name
+        value: local
+        action: upsert
+  batch:
+    timeout: 1s
+  # Copy only the bounded service identity into metric attributes. The
+  # Prometheus exporter must not turn every resource attribute (including
+  # service.instance.id) into a label.
+  transform/metrics:
+    metric_statements:
+      - context: resource
+        statements:
+          # service.instance.id is per-process and would otherwise become the
+          # exported_instance Prometheus label.
+          - delete_key(attributes, "service.instance.id")
+      - context: datapoint
+        statements:
+          - set(attributes["service_name"], resource.attributes["service.name"])
+
+exporters:
+  # Retain the Phase 2/3 Kafka path. Each exporter has its own queue/retry so a
+  # slow backend does not block the Kafka write or the other signal backends.
+  kafka:
+    brokers: [broker:19092]
+    logs:
+      topic: aiops.otlp.logs.v1
+      encoding: otlp_proto
+    metrics:
+      topic: aiops.otlp.metrics.v1
+      encoding: otlp_proto
+    traces:
+      topic: aiops.otlp.traces.v1
+      encoding: otlp_proto
+    partition_logs_by_trace_id: true
+    partition_metrics_by_resource_attributes: true
+    partition_traces_by_id: true
+    producer:
+      allow_auto_topic_creation: false
+    sending_queue:
+      enabled: true
+      queue_size: 1000
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+
+  # Logs use the SS4O schema: traceId/spanId are top-level keywords, service is
+  # resource.service.name, scenario is attributes.scenario.id.
+  opensearch:
+    http:
+      endpoint: http://opensearch:9200
+    logs_index: aiops-logs
+    mapping:
+      mode: ss4o
+    sending_queue:
+      enabled: true
+      queue_size: 1000
+      num_consumers: 4
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      max_interval: 30s
+      max_elapsed_time: 300s
+
+  # Prometheus scrapes this endpoint. Resource attributes become labels; the
+  # demo only emits bounded service/status/scenario/method dimensions.
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    resource_to_telemetry_conversion:
+      enabled: false
+    metric_expiration: 10m
+    # Preserve the OTLP sample timestamp so evidence can reject stale counters
+    # from an earlier run even when the value is still positive.
+    send_timestamps: true
+
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+    sending_queue:
+      enabled: true
+      queue_size: 1000
+      num_consumers: 4
+    retry_on_failure:
+      enabled: true
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [kafka, otlp/tempo]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, transform/metrics, batch]
+      exporters: [kafka, prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [kafka, opensearch]
+  telemetry:
+    metrics:
+      level: none

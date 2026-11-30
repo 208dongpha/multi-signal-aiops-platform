@@ -30,14 +30,14 @@ The table records the proposed architecture baseline. Only the Apache Kafka row 
 | Event broker | **Apache Kafka**, one broker product only, KRaft mode for local development | **Accepted and implemented for Phase 2 only.** Single-node KRaft in the opt-in `streaming` Compose profile; prefer the native Kafka protocol and the future Flink Kafka connector path over an additional broker-compatibility variable. Not a production availability claim. |
 | Stream processing | **Apache Flink 2.2.x with PyFlink DataStream API** and the matching Kafka connector artifact | Phase 3 implementation candidate; scoped local runtime verified for raw/curated/quarantine, checkpoint restore and bounded replay. Watermark follows Kafka record time while windows use OTLP event time; source idleness is unsupported. Reuse Python for transforms while retaining Flink event-time, state, and checkpoint capabilities. Current official docs expose the Kafka connector for Flink 2.2.1; use `5.1.0-2.2`; do not treat the stack as approved. |
 | Historical data | **MinIO** for local S3-compatible object storage; **Apache Iceberg** for table format; **Apache Polaris** as the Iceberg REST catalog | Phase 3 implementation candidate; scoped local runtime verified. Upstream MinIO image availability is unresolved; see the scoped Phase 3 section. Keep local object data disposable and synthetic. |
-| Logs and incident documents | **OpenSearch** | Proposed, not implemented. Search raw log evidence and store/query derived incident documents; do not add a second log-search engine. |
-| Metrics | **Prometheus** | Proposed, not implemented. Use a single-node Prometheus server for the demo and PromQL. Keep labels bounded; use Iceberg for longer-term historical/replay data rather than treating Prometheus as the lakehouse. |
-| Traces | **Grafana Tempo**, monolithic mode for local development | Proposed, not implemented. Receive/query OTLP traces without adding a separate trace store. Use MinIO object storage with a dedicated bucket or prefix when persistent trace blocks are enabled. |
+| Logs and incident documents | **OpenSearch** | Phase 4 implementation candidate; scoped local runtime verified for log ingestion/search. Search raw log evidence and store/query derived incident documents; do not add a second log-search engine. |
+| Metrics | **Prometheus** | Phase 4 implementation candidate; scoped local runtime verified with bounded labels and cumulative histograms. Use a single-node Prometheus server for the demo and PromQL. Keep labels bounded; use Iceberg for longer-term historical/replay data rather than treating Prometheus as the lakehouse. |
+| Traces | **Grafana Tempo**, monolithic mode for local development | Phase 4 implementation candidate; scoped local runtime verified for OTLP receive and trace-by-ID. Receive/query OTLP traces without adding a separate trace store. Local filesystem storage is used; MinIO-backed blocks are a later option. |
 | API | **FastAPI** for the incident/evidence REST API | Proposed, not implemented. Fits the Python service stack and provides an OpenAPI-described interface. API implementation remains in its authorized phase. A read-only MCP adapter over incident/timeline/evidence queries is recorded as a future optional direction after the API and evidence retrieval exist; it is not implemented and is not part of Phase 2, and it must not expose mutation or operational actions. Recording this direction does not approve any other ADR component or authorize an MCP server implementation. |
 | Detection and evaluation | Python + **scikit-learn**, starting with transparent statistical/rule baselines | Proposed, not implemented. Establish a reproducible baseline before evaluating Isolation Forest or other models; labels are for evaluation, not model input leakage. |
 | Experiment tracking | **MLflow**, introduced only with the model-evaluation phase | Proposed, not implemented. Start with local tracking; add a shared tracking server/storage only if team collaboration requires it. |
-| Dashboards | **Grafana** | Proposed, not implemented. Use Prometheus and Tempo data sources; expose linked log/incident evidence from OpenSearch where supported by the implemented query path. |
-| Local orchestration | **Docker Compose**, split into opt-in profiles | Partially implemented: the Phase 0–1 demo profile and the Phase 2 `streaming` profile exist. Later streaming/investigation services are proposed in separately startable profiles so ordinary tests do not require the full stack. |
+| Dashboards | **Grafana** | Phase 4 implementation candidate; provisioned Prometheus/Tempo/OpenSearch datasources and a minimal per-signal evidence dashboard. Alerts/incident dashboards remain later phases. |
+| Local orchestration | **Docker Compose**, split into opt-in profiles | Implemented for Phase 0–1 demo, Phase 2 `streaming`, Phase 3 `phase3`, and Phase 4 `phase4` under root `compose.yaml` (`name: aiops`). A bare `docker compose up` starts no service; ordinary tests do not require the full stack. |
 | Kubernetes packaging | Kubernetes + **Helm**, deferred to the deployment phase | Proposed, not implemented. Keep runtime manifests and deployment work out of early local integration phases. |
 | LLM summaries | **Not in the baseline stack** | Not implemented. Reconsider only after evidence retrieval and deterministic incident output work; any later LLM may summarize retrieved evidence but must not detect incidents or invent telemetry. |
 
@@ -52,21 +52,31 @@ Python services + OpenTelemetry SDK
       └─ Kafka topics aiops.otlp.{logs,metrics,traces}.v1 (OTLP Protobuf)
 ```
 
-Proposed for later phases (not implemented):
+Implemented in the scoped Phase 3/Phase 4 profiles:
 
 ```text
 Kafka topics
-  → Apache Flink (validation, event-time processing, correlation/features)
-      ├─ Prometheus / OpenSearch / Tempo (serving and investigation; Phase 4)
-      └─ Iceberg tables on MinIO (raw/curated history and replay; Phase 3)
-  → FastAPI incident/evidence API (Phase 6)
-      ├─ read-only MCP adapter over incident/timeline/evidence queries (future optional direction)
-      └─ Grafana dashboards and alerts
+  ├─ Apache Flink (validation, event-time processing)
+  │    └─ Iceberg tables on MinIO (raw/curated/quarantine; Phase 3)
+  └─ Collector phase4 fan-out
+       ├─ OpenSearch logs (SS4O, traceId)
+       ├─ Prometheus metrics endpoint (bounded labels, cumulative histograms)
+       └─ Tempo traces (OTLP; local storage)
+            └─ Grafana minimal evidence dashboard (Phase 4)
 ```
 
-Phase 2 defined and tested the topic names, OTLP serialization, version suffix, partition keys, retention, malformed-request handling, retries, and backpressure configuration. The producer is implemented; its ingestion into Flink and the object-store/backend fan-out remain future work. Flink-derived incident records are proposed for OpenSearch; Iceberg remains the proposed replayable historical record. The Collector-to-serving-store fan-out must be configured and tested in its own phase to avoid silently dropping a signal when one destination fails.
+Proposed for later phases (not implemented):
 
-Local profiles are brought up by phase from the root `compose.yaml` (`name: aiops`): a bare `docker compose up` starts nothing; the `streaming` profile adds Kafka and Collector; the Phase 3 `phase3` profile adds Flink/MinIO/Polaris and runs the scoped slice locally; the Phase 0–1 demo keeps its direct collector command; Phase 4 is expected to add OpenSearch/Prometheus/Tempo/Grafana. Kubernetes is a later deployment target, not a prerequisite for local development.
+```text
+Evidence backends
+  → FastAPI incident/evidence API (Phase 6)
+      ├─ read-only MCP adapter over incident/timeline/evidence queries (future optional direction)
+      └─ Grafana alerting/incident dashboards (Phase 7)
+```
+
+Phase 2 defined and tested the topic names, OTLP serialization, version suffix, partition keys, retention, malformed-request handling, retries, and backpressure configuration. Phase 3 implements the Flink/lake path; Phase 4 implements the serving backends and a minimal evidence dashboard. Incident records, alerting, and the FastAPI/MCP layer remain future work. The Collector fan-out has independent exporter queues; OpenSearch logs queued during a backend/DNS outage can be dropped, so Kafka/Iceberg remain the recovery source.
+
+Local profiles are brought up by phase from the root `compose.yaml` (`name: aiops`): a bare `docker compose up` starts nothing; the `streaming` profile adds Kafka and Collector; the Phase 3 `phase3` profile adds Flink/MinIO/Polaris and runs the scoped slice locally; the Phase 4 `phase4` profile adds OpenSearch/Prometheus/Tempo/Grafana while keeping Kafka; the Phase 0–1 demo keeps its direct collector command. Kubernetes is a later deployment target, not a prerequisite for local development.
 
 ## Alternatives considered
 
@@ -94,7 +104,7 @@ Rejected for the baseline: transparent deterministic behavior and traceable evid
 - MinIO, Polaris, Iceberg, and Flink require an explicit catalog, credentials, table layout, and object-store integration test. These details are not verified by this ADR.
 - Prometheus is a bounded-retention serving store, not the durable historical source; retention and cardinality limits must be written into the deployment profile.
 - Kafka image 4.1.2, Collector Contrib 0.143.0, and the Phase 2 topic/partition/retention contract are pinned by the implemented Phase 2 files. Flink, backend, Kubernetes, and CI versions remain unpinned until their phases implement and verify them.
-- Phase 0 and Phase 1 remain unchanged. The scoped Kafka decision authorizes only the implemented Phase 2 transport slice; the scoped Phase 3 candidate is authorized separately and is not complete. This ADR does not authorize Phase 4+, deployment, or acceptance of any phase.
+- Phase 0 and Phase 1 remain unchanged. The scoped Kafka decision authorizes only the implemented Phase 2 transport slice; the scoped Phase 3 and Phase 4 candidates are authorized separately and are not final stack approvals. This ADR does not authorize Phase 5+, deployment, or acceptance of any phase.
 
 ## Official references reviewed
 
@@ -108,6 +118,14 @@ Rejected for the baseline: transparent deterministic behavior and traceable evid
 - Grafana Tempo configuration and monolithic/local mode: <https://grafana.com/docs/tempo/latest/configuration/>
 - OpenSearch documentation: <https://docs.opensearch.org/latest/>
 - MLflow Tracking: <https://mlflow.org/docs/latest/ml/tracking/>
+
+### Scoped Phase 4 implementation candidate
+
+- **Scoped candidate, not a final stack approval:** OpenSearch `2.19.1` for logs, Prometheus `3.5.0` for metrics, Grafana Tempo `2.7.2` for traces, Grafana `11.6.1` for a minimal evidence dashboard, and Collector Contrib `0.143.0` fan-out. Kafka remains the accepted Phase 2 broker; no new broker/store is added.
+- **Verified sources:** Collector `0.143.0` exposes `opensearch`, `prometheus`, `otlp`, and `kafka` exporters; OpenSearch SS4O log schema uses `traceId`/`spanId` and `resource`/`attributes`; Prometheus exporter documents `resource_to_telemetry_conversion` and histogram/label normalization; Tempo and Grafana images/configs were pulled and booted locally.
+- **Runtime evidence:** `http_5xx` smoke produced Prometheus 3 requests/3 errors, an OpenSearch log with the trace ID, and the same Tempo trace with 6 spans across gateway/orders/inventory. Grafana datasources and dashboard loaded. A bounded Phase 3 job followed by `history_check.py` reproduced curated window counts from Iceberg raw for all three services.
+- **Limitations:** OpenSearch exporter drops logs during a backend/DNS outage (Kafka raw remains for replay); Tempo TraceQL search is not available in this local monolithic configuration (trace-by-ID works); Prometheus is a bounded-retention serving store; Phase 4 and Phase 3 are run sequentially on small hosts.
+- **Status:** implementation scoped complete; Architect review has not passed and Project Owner acceptance is pending. See `docs/PHASE_4_REPORT.md`.
 
 ## Approval
 

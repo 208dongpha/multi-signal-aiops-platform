@@ -2,6 +2,7 @@ name: aiops
 
 # Canonical entrypoint for the supported local modes.
 #
+#   docker compose --profile phase4 up -d --build     # Kafka -> Collector fan-out -> OpenSearch/Prometheus/Tempo/Grafana
 #   docker compose --profile phase3 up -d --build     # Kafka -> Flink -> Iceberg
 #   docker compose --profile streaming up -d --build  # Kafka + Collector only
 #
@@ -11,4 +12,4 @@ name: aiops
 # Collector image/configuration on the same host port as the streaming/phase3
 # Collector, so the two modes cannot share one canonical profile safely.
 include:
-  - path: phase3/compose.yaml
+  - path: phase4/compose.yaml
