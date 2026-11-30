@@ -206,7 +206,7 @@
         {
           "refId": "A",
           "query": "$trace_id",
-          "queryType": "traceId",
+          "queryType": "traceql",
           "tableType": "traces"
         }
       ]

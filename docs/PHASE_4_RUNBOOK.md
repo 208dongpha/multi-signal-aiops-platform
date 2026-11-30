@@ -42,6 +42,7 @@ Query thủ công:
 - Dashboard: **AIOps → Phase 4 — per-signal evidence** (`uid=phase4-evidence`).
 - Panel log: đặt biến `trace_id` bằng trace ID từ log, hoặc để trống và xem theo `service`.
 - Panel trace dùng Tempo trace-by-ID; TraceQL search không khả dụng với cấu hình monolithic/local này.
+- Grafana 11.6.1 Tempo frontend chỉ dispatch trace ID khi target có `queryType: traceql` và query chỉ chứa hex ID (ví dụ `$trace_id`); target top-level `queryType: traceId` bị bỏ qua và panel trắng. Dashboard đã được sửa; đã xác minh bằng Playwright frontend: trace `b86643426a562ee638b6cdd5e8cde13d` render 6 span. Không đổi target về `traceId`.
 
 ## 5. Kiểm tra lịch sử Iceberg (tuần tự, sau Phase 4)
 

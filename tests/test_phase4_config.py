@@ -90,7 +90,10 @@ class Phase4ConfigTests(unittest.TestCase):
             panel for panel in dashboard["panels"] if panel.get("type") == "traces"
         ]
         self.assertTrue(trace_panels)
-        self.assertEqual(trace_panels[0]["targets"][0]["queryType"], "traceId")
+        target = trace_panels[0]["targets"][0]
+        # Grafana 11.6 routes hex Trace IDs through the traceql frontend target.
+        self.assertEqual(target["queryType"], "traceql")
+        self.assertEqual(target["query"], "$trace_id")
 
 
 if __name__ == "__main__":
